@@ -16,7 +16,10 @@ import com.edde746.plezy.model.LibraryPage
 import com.edde746.plezy.model.MediaLibrary
 import com.edde746.plezy.model.MediaPlaylist
 import com.edde746.plezy.model.ServerId
+import com.edde746.plezy.playback.queue.PlayQueueLaunch
+import com.edde746.plezy.playback.queue.PlayQueueResult
 import com.edde746.plezy.presentation.browse.CardOptions
+import com.edde746.plezy.presentation.browse.QueueLaunch
 import com.edde746.plezy.presentation.browse.LoadState
 import com.edde746.plezy.presentation.browse.MediaActions
 import com.edde746.plezy.presentation.browse.MediaMenu
@@ -177,6 +180,10 @@ private class Fixture(val test: TestScope, profileId: String? = "profile-a", wit
     /** Each profile's stored playlist pins, and the profile whose pins Home shows. */
     val pins = MutableStateFlow<Map<String, List<String>?>>(emptyMap())
     val pinProfile = MutableStateFlow<String?>("profile-a")
+    lateinit var pinned: PinnedPlaylists
+
+    /** The play queues Home launched. */
+    val launches = mutableListOf<QueueLaunch>()
 
     /** Where the Home built over this store navigates, once built. */
     lateinit var navigator: PlezyNavigator
@@ -1583,7 +1590,7 @@ class HomeStoreTest {
     private val HomeStore.playlistCards get() = state.value.hubs.filter { it.title == T.playlists.title }.flatMap { row -> row.items.map { it.id } }
 
     @Test
-    fun aServersVideoPlaylistsShowInARowAboveTheHubsAndOpenTheirScreen() = runTest {
+    fun aServersVideoPlaylistsShowInARowAboveTheHubsAndPlayShuffledOrHeldOpenTheirScreen() = runTest {
         val f = Fixture(this)
         f.server.onDeck = { listOf(item("ep-1")) }
         f.server.hubs = { listOf(hub("hub-1")) }
@@ -1603,7 +1610,15 @@ class HomeStoreTest {
         home.openHub(row.id)
         assertEquals(Route.Home, f.navigator.backStack.value.last())
 
+        assertEquals(listOf(true, false), home.state.value.hubs.map { home.state.value.isPlaylists(it.id) })
         home.open(row.id, "server_1:2")
+        runCurrent()
+        assertEquals(listOf<QueueLaunch>(QueueLaunch.Playlist(playlist("2", smart = true), shuffle = true)), f.launches)
+        assertEquals(Route.Home, f.navigator.backStack.value.last())
+
+        home.menu(row.id, "server_1:2")
+        assertNull(f.menu.menu.value)
+        assertEquals(1, f.launches.size)
         assertEquals(Route.PlaylistDetail(ServerId("server_1"), "2"), f.navigator.backStack.value.last())
     }
 
@@ -1665,19 +1680,13 @@ class HomeStoreTest {
         f.server.playlists = { (1..4).map { playlist("$it") } }
         f.store.load().await()
         val home = home(f)
-        runCurrent()
-        val row = home.state.value.hubs.first().id
-        fun menuOf(id: String) = f.menu.peek { home.menu(row, "server_1:$id") }!!.entries.map { it.id }
-        fun pick(id: String, entry: String) {
-            f.menu.selectPeeked({ home.menu(row, "server_1:$id") }, entry)
+        fun pin(id: String, on: Boolean) {
+            f.pinned.set("server_1:$id", on)
             runCurrent()
         }
-        assertEquals(listOf("play", "shuffle", "pin", "delete"), menuOf("3"))
-
-        pick("3", "pin")
-        pick("2", "pin")
+        pin("3", true)
+        pin("2", true)
         assertEquals(listOf("3", "2", "1", "4").map { "server_1:$it" }, home.playlistCards)
-        assertEquals(listOf("play", "shuffle", "unpin", "delete"), menuOf("3"))
 
         // The other profile has pins of its own.
         f.pinProfile.value = "profile-b"
@@ -1686,20 +1695,11 @@ class HomeStoreTest {
         f.pinProfile.value = "profile-a"
         runCurrent()
 
-        pick("3", "unpin")
+        pin("3", false)
         assertEquals(listOf("2", "1", "3", "4").map { "server_1:$it" }, home.playlistCards)
-        pick("2", "unpin")
+        pin("2", false)
         assertEquals((1..4).map { "server_1:$it" }, home.playlistCards)
         assertNull(f.pins.value["profile-a"])
-    }
-
-    @Test
-    fun onlyVideoPlaylistsOfferAPin() = runTest {
-        val f = Fixture(this)
-        home(f)
-        fun offers(type: String) = f.menu.peek { f.menu.open(playlist("1").copy(playlistType = type)) }!!.entries.any { it.id == "pin" }
-        assertTrue(offers("video"))
-        assertFalse(offers("audio"))
     }
 
     @Test
@@ -1732,7 +1732,7 @@ class HomeStoreTest {
     ): HomeStore {
         val navigator = PlezyNavigator(Route.Home)
         f.navigator = navigator
-        val pinned = PinnedPlaylists(f.pinProfile, { id -> f.pins.map { it[id] } }, { id, keys -> f.pins.update { it + (id to keys) } }, scope)
+        f.pinned = PinnedPlaylists(f.pinProfile, { id -> f.pins.map { it[id] } }, { id, keys -> f.pins.update { it + (id to keys) } }, scope)
         val menu = MediaMenu(
             navigator = navigator,
             client = clients::client,
@@ -1749,9 +1749,8 @@ class HomeStoreTest {
             removals = f.removals,
             addedToList = { _, _ -> },
             play = {},
-            launchQueue = { throw AssertionError("no queue launch expected") },
+            launchQueue = { f.launches += it; PlayQueueLaunch("Play", backgroundScope) { PlayQueueResult.Success } },
             scope = backgroundScope,
-            providers = listOf(pinned),
             continueWatchingCopiesOf = f.store::continueWatchingCopiesOf,
         )
         f.menu = menu
@@ -1768,7 +1767,7 @@ class HomeStoreTest {
         )
         return HomeStore(
             MutableStateFlow(f.store), { null }, MutableStateFlow(CardOptions()), MutableStateFlow(false), watchState, actions, navigator,
-            row, selectLibrary, scope, pinned.state,
+            row, selectLibrary, scope, f.pinned.state,
         )
     }
 }

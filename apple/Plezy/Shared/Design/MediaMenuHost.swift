@@ -710,8 +710,6 @@ extension MenuIcon {
         case .arrowUp: "arrow.up"
         case .arrowDown: "arrow.down"
         case .favorite: "heart"
-        case .pin: "pin"
-        case .unpin: "pin.slash"
         }
     }
 }

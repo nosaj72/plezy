@@ -1197,8 +1197,7 @@ class AppSession(
             isOffline = { servers.offlineMode.isOffline.value },
             hasMultipleProfiles = { profiles.profiles.value.size > 1 },
             fresh = servers.watchState::apply,
-            // A pin changes what the menus offer too.
-            watchStateChanges = merge(servers.watchState.changes, pinnedPlaylists.state.map {}),
+            watchStateChanges = servers.watchState.changes,
             watchActions = servers.watchActions,
             deletions = servers.deletions,
             libraryRefresh = servers.libraryRefresh,
@@ -1213,7 +1212,7 @@ class AppSession(
                 }
             },
             scope = scope,
-            providers = listOf(MusicMenuEntries { musicScreens }, pinnedPlaylists) + downloads?.let { downloads ->
+            providers = listOf(MusicMenuEntries { musicScreens }) + downloads?.let { downloads ->
                 listOf(MenuSlot.DOWNLOADS, MenuSlot.LIST_DOWNLOADS).map { DownloadMenuEntries(downloads.controller, downloads.detail, servers.manager::client, it) }
             }.orEmpty() + trackerMenuEntries() + MetadataMenuEntries { metadata },
             playAudioPlaylist = { playlist, shuffle, startIndex ->
@@ -1350,6 +1349,7 @@ class AppSession(
                 removals = servers.removals.events,
                 edited = metadata.edited,
                 deletions = servers.deletions.events,
+                pins = pinnedPlaylists,
             )
         }, PlaylistDetailStore::close)
     }

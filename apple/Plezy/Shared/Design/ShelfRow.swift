@@ -133,7 +133,7 @@ extension ShelfRow where Action == EmptyView, End == EmptyView {
 /// a card after the last (`hub.viewAll`) that the remote's or the keyboard's arrows and Tab reach: on tvOS, on the Mac,
 /// and on iPhone and iPad while a keyboard is connected (`KeyboardPresence`). The provider's count of the whole result set where it reports one ("347
 /// results", not on tvOS) and the hub's server, where it names one, read in the heading. `onOpen`, `menu`
-/// and `onMenu`, where given, are each card's; `focus` puts the cards in the screen's focus state, each card's key
+/// and `onMenu` or `onHold`, where given, are each card's; `focus` puts the cards in the screen's focus state, each card's key
 /// `HubShelf.focusKey`.
 struct HubShelf: View {
     let hub: HubUi
@@ -141,6 +141,7 @@ struct HubShelf: View {
     var onOpen: ((MediaCardUi) -> Void)?
     var menu: ((MediaCardUi) -> [ItemMenuEntry])?
     var onMenu: ((MediaCardUi) -> Void)?
+    var onHold: ((MediaCardUi) -> Void)?
     var onViewAll: (() -> Void)?
 
     /// A card's key in the screen's focus state.
@@ -185,7 +186,7 @@ struct HubShelf: View {
                 card: card, shape: hub.shape,
                 focus: focus.map { CardFocus(binding: $0, key: Self.focusKey(hub: hub, card: card)) },
                 onOpen: onOpen.map { open in { open(card) } }, menu: menu?(card) ?? [],
-                onMenu: onMenu.map { open in { open(card) } }
+                onMenu: onMenu.map { open in { open(card) } }, onHold: onHold.map { open in { open(card) } }
             )
         } end: {
             if let viewAll, showsSeeAllCard {

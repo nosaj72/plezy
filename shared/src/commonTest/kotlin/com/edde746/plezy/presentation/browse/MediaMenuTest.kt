@@ -1492,11 +1492,6 @@ class MediaMenuTest {
         val downloads = listOf(MenuEntry("download", "Download", MenuIcon.DOWNLOAD), MenuEntry("sync", "Keep synced", MenuIcon.SYNC))
 
         assertEquals(listOf(listOf(PLAY, SHUFFLE), listOf("download", "sync"), listOf(DELETE)), groups(mapOf(MenuSlot.LIST_DOWNLOADS to downloads)))
-        val pin = listOf(MenuEntry("pin", "Pin to Home", MenuIcon.PIN))
-        assertEquals(
-            listOf(listOf(PLAY, SHUFFLE), listOf("pin"), listOf("download", "sync"), listOf(DELETE)),
-            groups(mapOf(MenuSlot.LIST_DOWNLOADS to downloads, MenuSlot.LIST_PIN to pin)),
-        )
         assertEquals(listOf(listOf(PLAY, SHUFFLE), listOf(DELETE)), groups(emptyMap()))
     }
 

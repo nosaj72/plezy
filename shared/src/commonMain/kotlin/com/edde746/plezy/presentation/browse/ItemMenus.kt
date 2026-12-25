@@ -45,7 +45,6 @@ enum class MenuIcon {
     PLAY, TRAILER, SHUFFLE, REPLAY, WATCHED, UNWATCHED, CLOSE, INFO, STAR, EDIT, LABEL, SEARCH, LINK_OFF, REMOVE, TV, LINK,
     VIDEO_FILE, OPEN_IN_NEW, DOWNLOAD, SYNC, SYNC_DISABLED, DELETE, DELETE_FOREVER, BOOKMARK_ADD, BOOKMARK_REMOVE, ADD,
     PLAYLIST, COLLECTION, SMART_PLAYLIST, PLAY_NEXT, QUEUE, INSTANT_MIX, ALBUM, ARTIST, ERROR, TIMER, ARROW_UP, ARROW_DOWN, FAVORITE,
-    PIN, UNPIN,
 }
 
 /**
@@ -85,10 +84,9 @@ data class ItemMenu(val title: String, val entries: List<MenuEntry>, val opening
 /**
  * Where a [MenuEntryProvider]'s entries go in an item's menu, in menu order: music actions first; Rate after Mark as
  * Watched and the watchlist after Rate; downloads before Add to…; metadata edits (Edit, Quick Tag, Match) after the file
- * entries. A playlist's or collection's download entries go in [LIST_DOWNLOADS], between Shuffle and Delete,
- * after its pin ([LIST_PIN]).
+ * entries. A playlist's or collection's download entries go in [LIST_DOWNLOADS], between Shuffle and Delete.
  */
-enum class MenuSlot { MUSIC, RATE, METADATA, DOWNLOADS, WATCHLIST, LIST_PIN, LIST_DOWNLOADS }
+enum class MenuSlot { MUSIC, RATE, METADATA, DOWNLOADS, WATCHLIST, LIST_DOWNLOADS }
 
 /**
  * Entries another feature adds to the menus (downloads, the watchlist, music, ratings, metadata edits): [entries] for a
@@ -306,10 +304,9 @@ internal fun playVersionChoice(id: String): Pair<Int, TranscodeQualityPreset?>? 
     return version to parts.getOrNull(1)?.let { name -> TranscodeQualityPreset.entries.firstOrNull { it.name == name } }
 }
 
-/** A playlist's or collection's entries, in order and in these groups: Play, Shuffle Play; [provided] pin; its downloads; Delete. */
+/** A playlist's or collection's entries, in order and in these groups: Play, Shuffle Play; [provided] downloads; Delete. */
 internal fun listMenuEntries(provided: Map<MenuSlot, List<MenuEntry>>): List<MenuEntry> = grouped(
     listOf(MenuEntry(PLAY, T.common.play, MenuIcon.PLAY), MenuEntry(SHUFFLE, T.mediaMenu.shufflePlay, MenuIcon.SHUFFLE)),
-    provided[MenuSlot.LIST_PIN].orEmpty(),
     provided[MenuSlot.LIST_DOWNLOADS].orEmpty(),
     listOf(MenuEntry(DELETE, T.common.delete, MenuIcon.DELETE, destructive = true)),
 )

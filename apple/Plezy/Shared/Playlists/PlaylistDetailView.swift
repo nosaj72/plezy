@@ -2,8 +2,8 @@ import SwiftUI
 import PlezyKit
 
 /// A playlist (`Route.PlaylistDetail`), titled in the navigation bar: "Smart Playlist" for a smart one, its action row
-/// (`ActionRow`: Play, the cast button (`CastButton`), Shuffle with its label, Delete; where the row has no room Shuffle
-/// round, then Shuffle and Delete behind ⋯, as the music pages' `MusicActions`), then its entries. A smart playlist is a
+/// (`ActionRow`: Play, the cast button (`CastButton`), Shuffle with its label, Pin to Home (a video playlist's), Delete; where the row has no room Shuffle
+/// and Pin round, then Shuffle, Pin and Delete behind ⋯, as the music pages' `MusicActions`), then its entries. A smart playlist is a
 /// read-only grid whose cards play the playlist from themselves. Another is a
 /// list of rows: the row plays from itself and its menu (a long press, a right click) is the item's.
 /// Edit (`playlist.edit`, offered while the playlist can be edited) reorders and removes rows, each change shown at
@@ -12,7 +12,7 @@ import PlezyKit
 /// ✕; on Apple TV Edit and Done in the action row, a ✕ per row and a handle that starts move mode (Up and Down move the
 /// row, the handle again saves, Back puts it back). Back (Escape on the Mac) leaves move mode, then Edit mode. Focus
 /// starts on the first row's entry (on Apple TV on Play, as on Compose TV). Identifiers as the Compose screen's: `playlist`,
-/// `playlist.<play|cast|shuffle|delete|more|edit|retry>`, `playlist.row.<i>[.handle|.remove]`. While the playlist
+/// `playlist.<play|cast|shuffle|pin|delete|more|edit|retry>`, `playlist.row.<i>[.handle|.remove]`. While the playlist
 /// loads, its spinner alone (`playlist.loading`).
 struct PlaylistDetailView: View {
     let app: AppModel
@@ -157,7 +157,7 @@ struct PlaylistDetailView: View {
 
     private func header(_ state: PlaylistDetailState, _ store: PlaylistDetailStore) -> some View {
         HStack(spacing: 12) {
-            if state.canPlay || state.canDelete {
+            if state.canPlay || state.canDelete || state.pinned != nil {
                 // The widest row that fits.
                 ViewThatFits(in: .horizontal) {
                     actions(state, store, .full)
@@ -201,7 +201,14 @@ struct PlaylistDetailView: View {
                         IconButton(systemImage: "shuffle", label: T.shared.common.shuffle, id: "playlist.shuffle") { store.play(shuffle: true) }
                     }
                 }
-                // Play, Cast, Shuffle, Edit, Delete: the music playlist page's order.
+                if let pinned = state.pinned?.boolValue {
+                    if level == .full {
+                        ActionButton(title: Self.pinTitle(pinned), id: "playlist.pin", systemImage: Self.pinSymbol(pinned), fullWidth: false, action: store.togglePin)
+                    } else {
+                        IconButton(systemImage: Self.pinSymbol(pinned), label: Self.pinTitle(pinned), id: "playlist.pin", action: store.togglePin)
+                    }
+                }
+                // Play, Cast, Shuffle, Pin, Edit, Delete: the music playlist page's order.
                 #if os(tvOS)
                 if state.editable || state.editing {
                     editToggle(state, store)
@@ -215,11 +222,19 @@ struct PlaylistDetailView: View {
         }
     }
 
-    /// Shuffle and Delete as ⋯'s entries.
+    /// Pin to Home, or Unpin from Home once `pinned`.
+    private static func pinTitle(_ pinned: Bool) -> String { pinned ? T.shared.playlists.unpin : T.shared.playlists.pin }
+
+    private static func pinSymbol(_ pinned: Bool) -> String { pinned ? "pin.slash" : "pin" }
+
+    /// Shuffle, Pin and Delete as ⋯'s entries.
     private func menu(_ state: PlaylistDetailState, _ store: PlaylistDetailStore) -> [ItemMenuEntry] {
         var entries: [ItemMenuEntry] = []
         if state.canPlay {
             entries.append(ItemMenuEntry(label: T.shared.common.shuffle, systemImage: "shuffle", id: "playlist.shuffle") { store.play(shuffle: true) })
+        }
+        if let pinned = state.pinned?.boolValue {
+            entries.append(ItemMenuEntry(label: Self.pinTitle(pinned), systemImage: Self.pinSymbol(pinned), id: "playlist.pin", action: store.togglePin))
         }
         if state.canDelete {
             entries.append(ItemMenuEntry(label: T.shared.playlists.delete, systemImage: "trash", id: "playlist.delete", destructive: true, action: store.delete))

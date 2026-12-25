@@ -82,8 +82,11 @@ data class HomeUiState(
     /** Every row in order: Continue Watching, then the playlists and the hubs. */
     val rows: List<HubUi> get() = listOfNotNull(continueWatching) + hubs
 
+    /** Whether [hubId] is a playlists row: its cards play their playlist shuffled, and held open its screen, not a menu. */
+    fun isPlaylists(hubId: String): Boolean = hubId.endsWith(PLAYLISTS_ROW)
+
     /** Whether the row [hubId] has a View all, however wide it is: a playlists row holds every playlist already. */
-    fun hasViewAll(hubId: String): Boolean = !hubId.endsWith(PLAYLISTS_ROW)
+    fun hasViewAll(hubId: String): Boolean = !isPlaylists(hubId)
 }
 
 /** The playlists rows' id, under their server's ([hubKey]). */
@@ -118,7 +121,7 @@ fun homeLoadingShelves(libraries: List<LibraryShortcutUi>): List<CardShape> {
  * Home's screen state over the active profile's [DiscoverStore] ([discover] follows profile switches): the rows as
  * cards under the card settings ([cardOptions]), the server's name after a hub's title when [showServerName] is on or
  * the hubs come from several servers, the servers' video playlists above the hubs ([HomePlaylists], the
- * [pinnedPlaylists] first; a card opens the playlist's screen, which plays it in order or shuffled), the chip row's
+ * [pinnedPlaylists] first; a card plays the playlist shuffled, held it opens the playlist's screen), the chip row's
  * libraries ([libraryRow]), and what the screen does: open a card ([open], Continue Watching's play directly), View all ([openHub]), Refresh ([refresh], a failure as
  * [HomeUiState.message], [refreshing] until it ends), the card's menu ([menu]), a library's shortcut ([openLibrary], as
  * the sidebar's library rows: [selectLibrary]). Its [state] starts from its sources' current values, so Home's first
@@ -189,12 +192,9 @@ class HomeStore(
     private fun playlist(hubId: String, cardId: String): MediaPlaylist? =
         currentContent().playlists.entries.firstOrNull { (server, _) -> playlistsRowId(server) == hubId }?.value?.firstOrNull { it.globalKey == cardId }
 
-    /** Opens the card [cardId] of the row [hubId]; Continue Watching's play directly, a playlist's opens its screen. */
+    /** Opens the card [cardId] of the row [hubId]; Continue Watching's play directly, a playlist's plays it shuffled. */
     fun open(hubId: String, cardId: String) {
-        playlist(hubId, cardId)?.let { playlist ->
-            val server = ServerId.tryParse(playlist.serverId) ?: return
-            return navigator.navigate(playlistRoute(server, playlist.id, playlist.playlistType))
-        }
+        playlist(hubId, cardId)?.let { return actions.menu.play(it, shuffle = true) }
         val item = item(cardId) ?: return
         actions.open(item, playDirectly = hubId == CONTINUE_WATCHING_ID)
     }
@@ -206,9 +206,12 @@ class HomeStore(
         navigator.navigate(Route.HubDetail(hubId, hub.title))
     }
 
-    /** Opens the menu of the card [cardId] of the row [hubId] ([MediaActions.menu]). */
+    /** The card [cardId] of the row [hubId] held: opens its menu ([MediaActions.menu]), a playlist's its screen. */
     fun menu(hubId: String, cardId: String) {
-        playlist(hubId, cardId)?.let { return actions.menu.open(it) }
+        playlist(hubId, cardId)?.let { playlist ->
+            val server = ServerId.tryParse(playlist.serverId) ?: return
+            return navigator.navigate(playlistRoute(server, playlist.id, playlist.playlistType))
+        }
         val item = item(cardId) ?: return
         actions.menu.open(item, MenuPlace(continueWatching = hubId == CONTINUE_WATCHING_ID))
     }

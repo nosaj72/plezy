@@ -10,6 +10,7 @@ import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.MediaPlaylist
 import com.edde746.plezy.model.ServerId
+import com.edde746.plezy.model.buildGlobalKey
 import com.edde746.plezy.model.formatEpisodeLabel
 import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.browse.MediaCardUi
@@ -21,6 +22,7 @@ import com.edde746.plezy.presentation.detail.SectionLoad
 import com.edde746.plezy.presentation.detail.followEdits
 import com.edde746.plezy.presentation.detail.onDeletion
 import com.edde746.plezy.presentation.detail.onRemoval
+import com.edde746.plezy.presentation.home.PinnedPlaylists
 import com.edde746.plezy.presentation.metadata.EditedItem
 import com.edde746.plezy.servers.DeletionEvent
 import com.edde746.plezy.servers.RemovalEvent
@@ -54,7 +56,8 @@ data class PlaylistRow(val key: String, val card: MediaCardUi, val name: String,
  * A playlist's screen: [rows] once loaded ([loading] before, [error] when the first page failed), the rest loading on
  * behind it ([loadingMore], [moreError] with a retry). A smart playlist is read only; another can be edited
  * ([editable]: reordered by drag or move mode, rows removed) once every page is in and no change is on its way.
- * [editing] is Edit mode (the rows' handles and ✕), [moving] the row move mode carries.
+ * [editing] is Edit mode (the rows' handles and ✕), [moving] the row move mode carries. [pinned]: whether the playlist
+ * is pinned to Home, null where it can't be (an audio playlist, which Home doesn't show) or while it loads.
  */
 data class PlaylistDetailState(
     val title: String = "",
@@ -68,6 +71,7 @@ data class PlaylistDetailState(
     val editable: Boolean = false,
     val editing: Boolean = false,
     val moving: Int? = null,
+    val pinned: Boolean? = null,
 ) {
     /** Play and Shuffle show. */
     val canPlay: Boolean get() = rows.isNotEmpty()
@@ -107,12 +111,15 @@ class PlaylistDetailStore(
     edited: Flow<EditedItem> = emptyFlow(),
     /** The items deleted, here or by another app. */
     deletions: Flow<DeletionEvent> = emptyFlow(),
+    /** The profile's playlists pinned to Home; null where none are kept. */
+    private val pins: PinnedPlaylists? = null,
 ) {
     private val scope = parentScope.childScope()
     private val mutableState = MutableStateFlow(PlaylistDetailState())
     private val items = MutableStateFlow<List<MediaItem>>(emptyList())
     private val removed = RemovedItems()
     private val pages = AppendPager(MediaItem::playlistItemId, { start -> requireClient().fetchPlaylistPage(playlistId, start, AppendPager.PAGE_SIZE) }, ::paged, removed::contains)
+    private val pinKey = buildGlobalKey(serverId, playlistId)
     private var playlist: MediaPlaylist? = null
     private var pending = false
 
@@ -146,7 +153,19 @@ class PlaylistDetailStore(
         scope.launch {
             pages.followEdits(edited, serverId, { client()?.fetchItem(it) }) { items.value = pages.items }
         }
+        scope.launch {
+            pins?.state?.collect { mutableState.value = mutableState.value.copy(pinned = pinned()) }
+        }
         load()
+    }
+
+    /** [PlaylistDetailState.pinned] as it stands. */
+    private fun pinned(): Boolean? = pins?.takeIf { playlist?.playlistType == VIDEO }?.let { pinKey in it.state.value }
+
+    /** Pins the playlist to Home, or unpins it. */
+    fun togglePin() {
+        val now = pinned() ?: return
+        pins?.set(pinKey, !now)
     }
 
     /** The playlist changed on the server: its rows are read again in place. */
@@ -185,7 +204,7 @@ class PlaylistDetailStore(
             // (its Play missing) while the watch state's pass on the rows is still on its way.
             publish(
                 fresh(pages.items).first(),
-                mutableState.value.copy(title = metadata.title, smart = metadata.smart, audio = metadata.playlistType == AUDIO, loading = false),
+                mutableState.value.copy(title = metadata.title, smart = metadata.smart, audio = metadata.playlistType == AUDIO, loading = false, pinned = pinned()),
             )
             loadRest()
         }
@@ -389,6 +408,7 @@ class PlaylistDetailStore(
     private companion object {
         const val TAG = "PlaylistDetailStore"
         const val AUDIO = "audio"
+        const val VIDEO = "video"
     }
 }
 

@@ -11,7 +11,7 @@ import PlezyKit
 /// One button: the tvOS card style lifts the artwork on focus; elsewhere it dims while pressed and shows the focus ring
 /// on keyboard focus. With `onOpen` a tap, a click or Select opens it; without, it is focusable and opens nothing.
 /// `menu`, when not empty, is its item menu (`itemMenu`); `onMenu`, where given, opens the shared item menu instead
-/// (`mediaMenuTrigger`). `focus` puts it in a screen's focus state. To accessibility it is one element, `card.<id>`:
+/// (`mediaMenuTrigger`), and `onHold`, where given, runs as Select is held in a menu's place (`holdAction`). `focus` puts it in a screen's focus state. To accessibility it is one element, `card.<id>`:
 /// the title, the caption and its state.
 struct PosterCard: View {
     let card: MediaCardUi
@@ -21,6 +21,7 @@ struct PosterCard: View {
     var onOpen: (() -> Void)?
     var menu: [ItemMenuEntry] = []
     var onMenu: (() -> Void)?
+    var onHold: (() -> Void)?
     /// iOS: false where the card's container shows its context menu and opens it for a controller itself
     /// (`mediaMenuTrigger`'s `systemMenu`, `opener`).
     var systemMenu = true
@@ -81,6 +82,7 @@ struct PosterCard: View {
                 .cardFocus(focus)
                 .itemMenu(entries: menu, probe: "card.\(card.id).menu")
                 .mediaMenuTrigger(onMenu, item: card, opener: systemMenu, systemMenu: systemMenu)
+                .holdAction(onHold)
         } else {
             artwork
                 #if os(tvOS)
@@ -603,5 +605,26 @@ struct BlankCard: View {
                     .fill(Palette.surfaceContainer)
                     .frame(width: bar, height: height)
             }
+    }
+}
+
+private extension View {
+    /// Opens the card's page (`open`) in its menu's place: on Apple TV as Select is held (or a controller's X), elsewhere
+    /// as the one entry, View details, of its context menu. Nothing without `open`.
+    @ViewBuilder
+    func holdAction(_ open: (() -> Void)?) -> some View {
+        if let open {
+            #if os(tvOS)
+            onLongPressGesture(minimumDuration: 0.5, perform: open)
+                .itemMenuOpener(open)
+            #else
+            itemMenu(
+                entries: [ItemMenuEntry(label: T.shared.mediaMenu.viewDetails, systemImage: "info.circle", id: "details", action: open)],
+                probe: "card.hold"
+            )
+            #endif
+        } else {
+            self
+        }
     }
 }

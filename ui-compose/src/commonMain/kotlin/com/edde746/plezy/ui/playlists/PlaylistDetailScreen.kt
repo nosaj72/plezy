@@ -93,7 +93,7 @@ import com.edde746.plezy.ui.theme.PlezyColors
 /**
  * A playlist ([Route.PlaylistDetail]): its title ("Smart playlist" under a smart one's), under it its [FoldingActionRow]
  * (the Play pill, the cast button (on phones it sits at the header's end instead, across from Back: [castInTopBar]),
- * Shuffle, Edit and Delete, the last ones folded into ⋮ `playlist.more` where the width runs out), then its entries. A
+ * Shuffle, Pin to Home (a video playlist's), Edit and Delete, the last ones folded into ⋮ `playlist.more` where the width runs out), then its entries. A
  * smart playlist is a read-only grid whose cards play the playlist from themselves. Another is a list of rows: the row
  * plays from itself; a long press, a right click or the Menu key opens the item's menu. Edit mode (Done in the top
  * bar, or Back, leaves it; Play, the cast button and Shuffle leave the action row meanwhile), as on the music playlist
@@ -102,7 +102,7 @@ import com.edde746.plezy.ui.theme.PlezyColors
  * it a place at a time, as Manage Libraries' rows do ([MovableRow]). Under a keyboard or remote focus starts on Play
  * (on the first entry where there is no Play); from a row Left goes to its handle, Right to its ✕, and in Edit mode
  * Down from Done goes to the first row's handle (on TV the first row). Harness names: `playlist`, `playlist.actions`,
- * `playlist.<play|shuffle|edit|delete|done|more|retry>`, `playlist.row.<i>[.handle|.remove|.up|.down]`.
+ * `playlist.<play|shuffle|pin|edit|delete|done|more|retry>`, `playlist.row.<i>[.handle|.remove|.up|.down]`.
  */
 @Composable
 fun PlaylistDetailScreen(app: AppSession, route: Route.PlaylistDetail, modifier: Modifier = Modifier) {
@@ -151,9 +151,12 @@ internal fun PlaylistPage(store: PlaylistDetailStore, onBack: () -> Unit, modifi
                 null
             },
         )
-        if (state.canPlay || state.canDelete) {
+        if (state.canPlay || state.canDelete || state.pinned != null) {
             val fold = listOfNotNull(
                 RowAction(PlezyIcons.Shuffle, T.common.shuffle, "playlist.shuffle") { store.play(shuffle = true) }.takeIf { state.canPlay && !state.editing },
+                state.pinned?.takeIf { !state.editing }?.let { pinned ->
+                    RowAction(if (pinned) PlezyIcons.PushPin else PlezyIcons.PushPinOutline, if (pinned) T.playlists.unpin else T.playlists.pin, "playlist.pin", onClick = store::togglePin)
+                },
                 // Kept, dimmed, in Edit mode: whatever slides under a second tap as Play and Shuffle leave is off.
                 RowAction(PlezyIcons.Edit, T.common.edit, "playlist.edit", enabled = state.editable && !state.editing) { store.edit(true) }.takeIf { state.canDelete },
                 RowAction(PlezyIcons.Delete, T.playlists.delete, "playlist.delete", enabled = !state.editing, onClick = store::delete).takeIf { state.canDelete },

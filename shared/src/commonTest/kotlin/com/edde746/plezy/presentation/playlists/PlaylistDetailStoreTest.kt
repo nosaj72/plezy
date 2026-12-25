@@ -8,6 +8,7 @@ import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.MediaPlaylist
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.presentation.browse.CardOptions
+import com.edde746.plezy.presentation.home.PinnedPlaylists
 import com.edde746.plezy.presentation.metadata.EditedItem
 import com.edde746.plezy.servers.DeletionEvent
 import com.edde746.plezy.servers.DeletionNotifier
@@ -31,6 +32,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class PlaylistDetailStoreTest {
     private val server = PlaylistBackend()
@@ -468,7 +470,35 @@ class PlaylistDetailStoreTest {
         assertEquals(listOf("e-1", "e-2"), ids(store))
     }
 
-    private fun TestScope.store() = PlaylistDetailStore(
+    @Test
+    fun aVideoPlaylistIsPinnedToHomeAndUnpinned() = runTest {
+        server.entries = entries(1)
+        val stored = MutableStateFlow<List<String>?>(listOf("plex:other"))
+        val pins = PinnedPlaylists(MutableStateFlow("profile"), { stored }, { _, keys -> stored.value = keys }, backgroundScope)
+        val store = store(pins)
+        assertNull(store.state.value.pinned, "not while it loads")
+        advanceUntilIdle()
+        runCurrent()
+        assertEquals(false, store.state.value.pinned)
+
+        store.togglePin()
+        runCurrent()
+        assertEquals(true, store.state.value.pinned)
+        assertEquals(listOf("plex:other", "plex:pl-1"), stored.value)
+
+        store.togglePin()
+        runCurrent()
+        assertEquals(false, store.state.value.pinned)
+        assertEquals(listOf("plex:other"), stored.value)
+
+        server.playlist = server.playlist.copy(playlistType = "audio")
+        val audio = store(pins)
+        advanceUntilIdle()
+        runCurrent()
+        assertNull(audio.state.value.pinned, "Home shows no audio playlists")
+    }
+
+    private fun TestScope.store(pins: PinnedPlaylists? = null) = PlaylistDetailStore(
         client = { server },
         serverId = ServerId("plex"),
         playlistId = "pl-1",
@@ -483,6 +513,7 @@ class PlaylistDetailStoreTest {
         removals = removals.events,
         edited = edits,
         deletions = deletions.events,
+        pins = pins,
     )
 
     private fun ids(store: PlaylistDetailStore) = store.state.value.rows.map { it.card.id.removePrefix("p:").let { key -> "e-$key" } }

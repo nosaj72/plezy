@@ -2,7 +2,8 @@ import SwiftUI
 import PlezyKit
 
 /// Home: Continue Watching first, then Home's shortcuts (`HomeShortcuts`), then the video playlists and the hubs, each
-/// a shelf (`HubShelf`). A playlist's card opens its page, with Play and Shuffle (`PlaylistDetailView`).
+/// a shelf (`HubShelf`). A playlist's card plays it shuffled; held, it opens the
+/// playlist's page (`PlaylistDetailView`), which plays it in order too and pins it.
 /// Nothing sits above the first shelf: no header and no bar buttons on any device; Refresh is also
 /// ⌘R and pull to refresh. While Home loads, a loading shelf in Continue Watching's place (titled, in its cards' shape,
 /// as tall as its row) and loading shelves in the hubs', in the shapes of the rows to come once the chip row's libraries
@@ -149,10 +150,12 @@ struct HomeView: View {
     }
 
     private func shelf(_ hub: HubUi, state: HomeUiState, store: HomeStore) -> some View {
-        HubShelf(
+        let playlists = state.isPlaylists(hubId: hub.id)
+        return HubShelf(
             hub: hub, focus: $focus,
             onOpen: { card in store.open(hubId: hub.id, cardId: card.id) },
-            onMenu: { card in store.menu(hubId: hub.id, cardId: card.id) },
+            onMenu: playlists ? nil : { card in store.menu(hubId: hub.id, cardId: card.id) },
+            onHold: playlists ? { card in store.menu(hubId: hub.id, cardId: card.id) } : nil,
             onViewAll: state.hasViewAll(hubId: hub.id) ? { store.openHub(hubId: hub.id) } : nil
         )
     }
