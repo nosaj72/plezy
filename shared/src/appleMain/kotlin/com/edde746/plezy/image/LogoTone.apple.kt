@@ -22,7 +22,19 @@ import platform.CoreGraphics.kCGBitmapByteOrder32Little
  * else null (draw it as it is). Frames over a megapixel are left alone: a clear logo is far smaller.
  */
 @OptIn(ExperimentalForeignApi::class)
-fun toneLogo(image: CGImageRef?, ink: Long, remapMixed: Boolean): CGImageRef? {
+fun toneLogo(image: CGImageRef?, ink: Long, remapMixed: Boolean): CGImageRef? = redrawn(image) { pixels, width, height ->
+    if (analyzeLogoTone(pixels, width, height, stride = 2).recolours(remapMixed)) remapLightNeutral(pixels, ink) else null
+}
+
+/** [image] lightened to read on dark artwork ([lightenDark]) when it is a dark mark ([isDarkLogo]), else null, as [toneLogo]. */
+@OptIn(ExperimentalForeignApi::class)
+fun lightenLogo(image: CGImageRef?): CGImageRef? = redrawn(image) { pixels, width, height ->
+    if (isDarkLogo(pixels, width, height, stride = 2)) lightenDark(pixels) else null
+}
+
+/** [image] with its straight-alpha pixels as [recolour] makes them; null where that is null or the image isn't one to recolour. */
+@OptIn(ExperimentalForeignApi::class)
+private fun redrawn(image: CGImageRef?, recolour: (pixels: IntArray, width: Int, height: Int) -> IntArray?): CGImageRef? {
     val width = CGImageGetWidth(image).toInt()
     val height = CGImageGetHeight(image).toInt()
     if (width <= 0 || height <= 0 || width.toLong() * height > 1L shl 20) return null
@@ -30,8 +42,7 @@ fun toneLogo(image: CGImageRef?, ink: Long, remapMixed: Boolean): CGImageRef? {
     val premultiplied = IntArray(width * height)
     if (!premultiplied.usePinned { draw(image, it.addressOf(0), width, height) }) return null
     val straight = IntArray(premultiplied.size) { unpremultiply(premultiplied[it]) }
-    if (!analyzeLogoTone(straight, width, height, stride = 2).recolours(remapMixed)) return null
-    val out = remapLightNeutral(straight, ink)
+    val out = recolour(straight, width, height) ?: return null
     for (i in out.indices) out[i] = premultiply(out[i])
     return out.usePinned { pinned ->
         val space = CGColorSpaceCreateDeviceRGB()

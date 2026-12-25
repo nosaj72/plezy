@@ -32,6 +32,18 @@ class LogoToneTest {
     }
 
     @Test
+    fun `only a dark mark is lightened and its bright colours stay`() {
+        val black = 0xFF101010.toInt()
+        val red = 0xFFE01010.toInt()
+        assertTrue(isDarkLogo(IntArray(100) { if (it < 40) black else 0 }, 10, 10))
+        assertTrue(isDarkLogo(IntArray(100) { if (it < 40) black else red }, 10, 10))
+        assertEquals(false, isDarkLogo(IntArray(100) { if (it < 60) black else WHITE.toInt() }, 10, 10))
+        assertEquals(false, isDarkLogo(IntArray(100) { red }, 10, 10))
+        assertEquals(false, isDarkLogo(IntArray(100), 10, 10))
+        assertEquals(listOf(0xFFFFFFFF.toInt(), red, 0), lightenDark(intArrayOf(black, red, 0x00101010)).toList())
+    }
+
+    @Test
     fun `a near empty frame is unknown`() {
         assertEquals(LogoTone.UNKNOWN, tone(raster { rect(0.0, 0.0, 8.0, 8.0, WHITE) }))
     }

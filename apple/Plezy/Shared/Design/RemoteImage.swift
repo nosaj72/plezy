@@ -25,7 +25,8 @@ import SwiftUI
 /// in place of an episode's still gives nothing away); without one nothing more is requested.
 ///
 /// A `logo` on a light theme is recoloured to read on it (`LogoInk`); a title's on a dark one gets a thin light halo, so
-/// dark lettering in it (a network's name in black) still reads on the dark page.
+/// dark lettering in it (a network's name in black) still reads on the dark page. One over artwork (`.artwork`) is
+/// lightened where it is dark, on any theme (`LogoLighten`).
 ///
 /// `onResult`, where given, hears what became of `artwork`'s image (`ArtworkOutcome`).
 struct RemoteImage<Placeholder: View>: View {
@@ -122,7 +123,9 @@ struct RemoteImage<Placeholder: View>: View {
                                y: alignment.vertical == .top ? 0 : alignment.vertical == .bottom ? 1 : 0.5)
         if layoutDirection == .rightToLeft { anchor.x = 1 - anchor.x }
         var request = ArtworkResize(pixels: pixels, fill: contentMode == .fill, anchor: anchor).request(url)
-        if let logo, colorScheme == .light, let theme = ThemeState.shared.theme,
+        if logo == .artwork {
+            request.processors.append(LogoLighten())
+        } else if let logo, colorScheme == .light, let theme = ThemeState.shared.theme,
            let ink = LogoToneKt.logoInk(palette: theme.palette ?? theme.light) {
             request.processors.append(LogoInk(ink: ink.int64Value, remapMixed: logo == .cell))
         }
@@ -311,9 +314,23 @@ enum LastMade {
 }
 
 /// Where a clear logo sits, which decides whether a mark with significant colour is recoloured too: a title's logo keeps
-/// its look, a small channel cell's is recoloured whatever it is.
+/// its look, a small channel cell's is recoloured whatever it is, one over darkened artwork (a Continue Watching card's)
+/// is lightened where it is dark.
 enum LogoRecolour {
-    case title, cell
+    case title, cell, artwork
+}
+
+/// A dark clear logo turned light (`lightenLogo`), so a black mark reads over darkened artwork; any other keeps its
+/// pixels.
+struct LogoLighten: ImageProcessing, Hashable {
+    var identifier: String { "plezy/logo-lighten" }
+
+    func process(_ image: PlatformImage) -> PlatformImage? {
+        guard let source = image.uprightCGImage,
+              let made = LogoTone_appleKt.lightenLogo(image: Unmanaged.passUnretained(source).toOpaque())
+        else { return image }
+        return PlatformImage(upright: Unmanaged<CGImage>.fromOpaque(made).takeRetainedValue())
+    }
 }
 
 /// A light clear logo recoloured towards `ink`, the light theme's text colour (`toneLogo`), so a white mark made for

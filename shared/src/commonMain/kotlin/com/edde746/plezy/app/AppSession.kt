@@ -32,6 +32,7 @@ import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.AccountRef
 import com.edde746.plezy.model.ServerId
+import com.edde746.plezy.model.isContinueWatchingHub
 import com.edde746.plezy.model.buildGlobalKey
 import com.edde746.plezy.music.MusicPlaybackService
 import com.edde746.plezy.music.MusicSessionStore
@@ -1423,14 +1424,19 @@ class AppSession(
         if (route !is Route.HubDetail) return null
         val discover = mutableDiscover.value
         val data = discover.state.value
-        val toCard = { item: MediaItem -> item.toCardUi(ServerId.tryParse(item.serverId)?.let(servers.store::client), cardOptions.value) }
+        val toCard = { continueWatching: Boolean ->
+            { item: MediaItem ->
+                val options = cardOptions.value
+                item.toCardUi(ServerId.tryParse(item.serverId)?.let(servers.store::client), if (continueWatching) options.continueWatching() else options)
+            }
+        }
         val create: () -> HubDetailStore = if (route.hubId == HomeStore.CONTINUE_WATCHING_ID) {
             {
                 HubDetailStore(
                     HomeStore.continueWatchingHub(data.onDeck, data.hasMoreContinueWatching),
                     client = { null },
                     loadItems = discover::loadAllContinueWatching,
-                    toCard = toCard,
+                    toCard = toCard(true),
                     parentScope = scope,
                     watchStates = servers.watchStates.events,
                     edited = metadata.edited,
@@ -1448,7 +1454,7 @@ class AppSession(
                     hub,
                     { hub.serverId?.let { ServerId.tryParse(it) }?.let(servers.store::client) },
                     null,
-                    toCard,
+                    toCard(hub.isContinueWatchingHub),
                     scope,
                     watchStates = servers.watchStates.events,
                     edited = metadata.edited,

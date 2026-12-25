@@ -120,6 +120,48 @@ fun remapLightNeutral(pixels: IntArray, ink: Long): IntArray {
     }
 }
 
+/**
+ * Whether a frame of straight-alpha `0xAARRGGBB` [pixels] is a dark mark, lost on dark artwork: sampling every [stride]th
+ * pixel on both axes, two in five opaque pixels (alpha 32 and up) are dark (no channel over 110) and at most one in ten
+ * is light (luma 153 and up), so light lettering with a dark outline or shadow is none. Under 2 % opaque is none either.
+ */
+fun isDarkLogo(pixels: IntArray, width: Int, height: Int, stride: Int = 1): Boolean {
+    var sampled = 0
+    var opaque = 0
+    var dark = 0
+    var light = 0
+    for (y in 0 until height step stride) {
+        for (x in 0 until width step stride) {
+            val pixel = pixels[y * width + x]
+            sampled++
+            if (pixel ushr 24 < 32) continue
+            opaque++
+            val r = pixel shr 16 and 0xFF
+            val g = pixel shr 8 and 0xFF
+            val b = pixel and 0xFF
+            if (maxOf(r, g, b) <= 110) dark++ else if (luma(r, g, b) >= 153) light++
+        }
+    }
+    return opaque > 0 && opaque * 50 >= sampled && dark * 5 >= opaque * 2 && light * 10 <= opaque
+}
+
+/**
+ * [pixels] (straight-alpha `0xAARRGGBB`) with each pixel moved towards white by how dark it is: fully with no channel
+ * over 76, not at all with one of 140 or more, so a bright colour keeps its pixels. Alpha stays, and fully transparent
+ * pixels become 0.
+ */
+fun lightenDark(pixels: IntArray): IntArray = IntArray(pixels.size) { i ->
+    val pixel = pixels[i]
+    val a = pixel ushr 24
+    if (a == 0) return@IntArray 0
+    val r = pixel shr 16 and 0xFF
+    val g = pixel shr 8 and 0xFF
+    val b = pixel and 0xFF
+    val w = ((140 - maxOf(r, g, b)) * 4).coerceIn(0, 255)
+    fun lift(channel: Int) = channel + (255 - channel) * w / 255
+    (a shl 24) or (lift(r) shl 16) or (lift(g) shl 8) or lift(b)
+}
+
 private fun luma(r: Int, g: Int, b: Int): Int = (r * 77 + g * 150 + b * 29) shr 8
 
 private const val TRANSPARENT: Byte = 0

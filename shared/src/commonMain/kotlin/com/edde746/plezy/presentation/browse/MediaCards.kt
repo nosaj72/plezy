@@ -29,6 +29,8 @@ import com.edde746.plezy.model.CardShape as ItemShape
  *   episode-thumbnail mode.
  * @param showTitleImplied the card sits inside its own show (a show's episode rail on TV): an episode is titled by its
  *   own title and captioned by its number and runtime, without the show's name or a season link.
+ * @param titleOnBackdrop the card shows its movie's or show's background with the title's logo over it, an episode its
+ *   show's ([continueWatching]).
  */
 data class CardOptions(
     val episodePosterMode: EpisodePosterMode = EpisodePosterMode.EPISODE_THUMBNAIL,
@@ -38,7 +40,12 @@ data class CardOptions(
     val showUnwatchedCount: Boolean = true,
     val mixedHub: Boolean = false,
     val showTitleImplied: Boolean = false,
-)
+    val titleOnBackdrop: Boolean = false,
+) {
+    /** Continue Watching's cards: all wide whatever the episode poster mode, each title's logo over its background. */
+    fun continueWatching(): CardOptions =
+        copy(episodePosterMode = EpisodePosterMode.EPISODE_THUMBNAIL, mixedHub = true, titleOnBackdrop = true)
+}
 
 /** Whether [this] item is drawn with the watched mark. Music never is: a played track or album is no video seen. */
 internal fun MediaItem.showsWatched(options: CardOptions): Boolean =
@@ -55,6 +62,9 @@ fun MediaItem.toCardUi(client: MediaBackend?, options: CardOptions = CardOptions
     val offset = viewOffsetMs
     val duration = durationMs
     val titleImplied = options.showTitleImplied && kind == MediaKind.EPISODE
+    val still = Artwork.of(client, posterThumb(mode, options.mixedHub), shape.imageKind())
+    val backdrop = if (options.titleOnBackdrop && isVideoContent) Artwork.of(client, heroBackdropPaths.firstOrNull(), shape.imageKind()) else null
+    val blurred = spoiler && mode == EpisodePosterMode.EPISODE_THUMBNAIL
     val seasonLink = if (kind == MediaKind.EPISODE && parentIndex != null && parentId != null) detailRouteOf(this) else null
     return MediaCardUi(
         id = globalKey,
@@ -62,12 +72,18 @@ fun MediaItem.toCardUi(client: MediaBackend?, options: CardOptions = CardOptions
         caption = gridCaption(options.showEpisodeNumber, titleImplied),
         shape = shape,
         placeholder = placeholderKind(kind),
-        artwork = Artwork.of(client, posterThumb(mode, options.mixedHub), shape.imageKind()),
-        // 16:9 thumbs never fall back; posters and squares do.
-        fallbackArtwork = if (shape == CardShape.WIDE) null else Artwork.of(client, posterThumbFallback(mode, options.mixedHub), shape.imageKind()),
-        blurred = spoiler && mode == EpisodePosterMode.EPISODE_THUMBNAIL,
+        artwork = backdrop ?: still,
+        fallbackArtwork = when {
+            // A fallback shows sharp, so not a spoiler's still.
+            backdrop != null -> still.takeIf { it != backdrop && !blurred }
+            // 16:9 thumbs never fall back; posters and squares do.
+            shape == CardShape.WIDE -> null
+            else -> Artwork.of(client, posterThumbFallback(mode, options.mixedHub), shape.imageKind())
+        },
+        blurred = blurred && backdrop == null,
         backdrops = heroBackdropPaths.mapNotNull { Artwork.of(client, it, ImageKind.ART) },
         logo = Artwork.of(client, clearLogoPath, ImageKind.HERO_LOGO),
+        titleOnArtwork = backdrop != null,
         summary = if (spoiler) null else summary?.takeIf { it.isNotBlank() },
         metadata = heroMetadata(),
         watched = showsWatched(options),
@@ -146,16 +162,16 @@ fun MediaItem.listSubtitle(showEpisodeNumber: Boolean): String? {
 
 /**
  * [this] hub as a row, its cards mapped by [toCardUi] ([client] the hub's server), laid out as a mixed hub where its
- * items make one ([isMixedHub]).
+ * items make one ([isMixedHub]), or as Continue Watching's ([CardOptions.continueWatching]).
  */
 fun MediaHub.toHubUi(client: MediaBackend?, options: CardOptions = CardOptions(), continueWatching: Boolean = false): HubUi {
-    val cardOptions = options.copy(mixedHub = isMixedHub(items, options.episodePosterMode))
+    val cardOptions = if (continueWatching) options.continueWatching() else options.copy(mixedHub = isMixedHub(items, options.episodePosterMode))
     val cards = items.map { it.toCardUi(client, cardOptions) }
     return HubUi(
         id = hubKey(serverId, id),
         title = title,
         items = cards,
-        shape = hubShape(cards.map { it.shape }, options.episodePosterMode == EpisodePosterMode.EPISODE_THUMBNAIL),
+        shape = hubShape(cards.map { it.shape }, cardOptions.episodePosterMode == EpisodePosterMode.EPISODE_THUMBNAIL),
         more = more,
         continueWatching = continueWatching,
     )

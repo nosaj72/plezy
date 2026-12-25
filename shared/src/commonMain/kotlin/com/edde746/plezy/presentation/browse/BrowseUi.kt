@@ -32,6 +32,8 @@ data class MediaCardUi(
     val backdrops: List<Artwork> = emptyList(),
     /** The item's clear logo, which the hero and the spotlight show in place of the title. */
     val logo: Artwork? = null,
+    /** The [artwork] is the item's background, over which the card shows its [logo] (or [title] without one): Continue Watching's. */
+    val titleOnArtwork: Boolean = false,
     val summary: String? = null,
     /** The hero's and spotlight's metadata line ("TV Show • ★ 8.4 • TV-MA • 2019"). */
     val metadata: String? = null,

@@ -26,7 +26,6 @@ import com.edde746.plezy.servers.DEFAULT_HUB_LIBRARY_KINDS
 import com.edde746.plezy.servers.WatchStateStore
 import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.strings.T
-import com.edde746.plezy.model.EpisodePosterMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
@@ -57,8 +56,8 @@ import kotlinx.coroutines.launch
  * @param retrying a pass is under way while [failedServers] shows: its Retry's spinner.
  * @param message a one-off message to show (a failed Refresh), until [HomeStore.messageShown].
  * @param libraries the visible libraries' shortcuts, after Home's own in its chip row ([libraryShortcuts]).
- * @param loadingShape the shape Continue Watching's loading shelf takes: its cards' usual shape under the card
- *   settings (wide with episode thumbnails), so the row keeps its height as the cards arrive.
+ * @param loadingShape the shape Continue Watching's loading shelf takes: its cards' (wide), so the row keeps its height
+ *   as the cards arrive.
  * @param shortcutsShown the chip row shows: it has been whole ([LibraryRow.settled], as the profile's servers answered,
  *   now or the last time, [KnownLibraryRow]) while this Home lived, so the row shows at once rather than change in
  *   steps, and stays while the libraries load again.
@@ -76,7 +75,7 @@ data class HomeUiState(
     val retrying: Boolean = false,
     val message: String? = null,
     val libraries: List<LibraryShortcutUi> = emptyList(),
-    val loadingShape: CardShape = CardShape.POSTER,
+    val loadingShape: CardShape = CardShape.WIDE,
     val shortcutsShown: Boolean = true,
     val loadingHubs: List<CardShape> = emptyList(),
 ) {
@@ -277,7 +276,6 @@ class HomeStore(
             retrying = failedServers != null && (data.isLoading || data.areHubsLoading),
             message = message,
             libraries = row.libraries,
-            loadingShape = if (options.episodePosterMode == EpisodePosterMode.EPISODE_THUMBNAIL) CardShape.WIDE else CardShape.POSTER,
             shortcutsShown = shortcutsShown,
             loadingHubs = if (row.settled) homeLoadingShelves(row.libraries) else emptyList(),
         )
@@ -300,19 +298,19 @@ class HomeStore(
     }
 
     /**
-     * Continue Watching is a mixed row whatever it holds now: with episode thumbnails every card is wide (movies and shows
-     * in their wide art), so the row has its loading shelf's shape ([HomeUiState.loadingShape]) and keeps it as its kinds
-     * change.
+     * Continue Watching's cards are wide whatever it holds and the card settings say, each its title's logo over its
+     * background ([CardOptions.continueWatching]), so the row has its loading shelf's shape ([HomeUiState.loadingShape])
+     * and keeps it as its kinds change.
      */
     private fun continueWatchingRow(onDeck: List<MediaItem>, more: Boolean, options: CardOptions): HubUi? {
         if (onDeck.isEmpty()) return null
-        val mixed = options.copy(mixedHub = true)
-        val cards = onDeck.map { it.toCardUi(client(it), mixed) }
+        val own = options.continueWatching()
+        val cards = onDeck.map { it.toCardUi(client(it), own) }
         return HubUi(
             id = CONTINUE_WATCHING_ID,
             title = T.discover.continueWatching,
             items = cards,
-            shape = hubShape(cards.map { it.shape }, options.episodePosterMode == EpisodePosterMode.EPISODE_THUMBNAIL),
+            shape = hubShape(cards.map { it.shape }, episodeThumbnails = true),
             more = more,
             continueWatching = true,
         )

@@ -53,6 +53,29 @@ class MediaCardsTest {
     }
 
     @Test
+    fun continueWatchingShowsEachTitlesBackgroundUnderItsLogoWhateverTheCardSettings() {
+        val episode = testMediaItem("e", MediaKind.EPISODE, "server-a", thumbPath = "/still", clearLogoPath = "/logo", artPath = "/art")
+            .copy(grandparentArtPath = "/show-art", grandparentThumbPath = "/show-poster")
+        val movie = testMediaItem("m", MediaKind.MOVIE, "server-a", thumbPath = "/poster", artPath = "/movie-art")
+        for (mode in EpisodePosterMode.entries) {
+            val row = mixedRow(episode, movie).toHubUi(backend, CardOptions(episodePosterMode = mode, hideSpoilers = true), continueWatching = true)
+            assertEquals(CardShape.WIDE, row.shape, "$mode")
+            assertEquals(listOf("/show-art", "/movie-art"), row.items.map { it.artwork?.path }, "$mode")
+            assertEquals(listOf(true, true), row.items.map { it.titleOnArtwork }, "$mode")
+            assertEquals(listOf(false, false), row.items.map { it.blurred }, "the show's background gives nothing away")
+            assertEquals(listOf("/logo", null), row.items.map { it.logo?.path })
+            assertEquals(null, row.items[0].fallbackArtwork, "an unwatched episode's still stays hidden")
+        }
+        assertEquals("/still", episode.toCardUi(backend, CardOptions().continueWatching()).fallbackArtwork?.path)
+        assertEquals(false, episode.toCardUi(backend).titleOnArtwork)
+
+        val bare = episode.copy(artPath = null, grandparentArtPath = null).toCardUi(backend, CardOptions(hideSpoilers = true).continueWatching())
+        assertEquals("/still", bare.artwork?.path)
+        assertEquals(true, bare.blurred)
+        assertEquals(false, bare.titleOnArtwork)
+    }
+
+    @Test
     fun aRowTheServerCallsMixedKeepsThePostersOfItsMoviesAlone() {
         val row = mixedRow(item("a", MediaKind.MOVIE), item("b", MediaKind.MOVIE)).toHubUi(null)
 

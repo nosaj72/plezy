@@ -321,7 +321,8 @@ struct CardArtworkShape: Shape {
 /// `artwork` is remembered (`FailedArtwork`), so later cards start at the fallback. Blurred past recognition where the
 /// card says (`blurred`: an unwatched episode's own still while spoilers are hidden). The quality labels down the
 /// leading corner, the watched check or the unwatched count at the trailing one, the progress along the foot
-/// (`ArtworkProgress`).
+/// (`ArtworkProgress`). A card whose artwork is its background (`titleOnArtwork`) has its title's logo over it
+/// (`CardTitleArt`).
 struct CardArtwork: View {
     let card: MediaCardUi
     let size: CGSize
@@ -339,8 +340,60 @@ struct CardArtwork: View {
             }
         }
         .frame(width: size.width, height: size.height)
+        .overlay { if card.titleOnArtwork { CardTitleArt(card: card, size: size) } }
         // One overlay for the marks a card may have, most cards none: each the artwork's size, its mark at its corner.
         .overlay { CardMarks(card: card) }
+    }
+}
+
+/// The title over a card's background (`MediaCardUi.titleOnArtwork`), `size` points: the clear logo, or the title in bold
+/// without one (or once it fails), at the bottom leading corner above the progress bar's place, so a row's logos line up.
+/// The artwork darkens towards that corner and the logo casts a soft shadow, so it reads on light artwork too; a dark
+/// logo is lightened (`LogoRecolour.artwork`).
+struct CardTitleArt: View {
+    let card: MediaCardUi
+    let size: CGSize
+
+    var body: some View {
+        let box = CGSize(width: size.width * 0.6, height: size.height * 0.36)
+        ZStack(alignment: .bottomLeading) {
+            LinearGradient(
+                stops: [.init(color: Palette.scrim.opacity(0.7), location: 0), .init(color: Palette.scrim.opacity(0.45), location: 0.35),
+                        .init(color: Palette.scrim.opacity(0), location: 0.8)],
+                startPoint: .bottom, endPoint: .top
+            )
+            RadialGradient(
+                colors: [Palette.scrim.opacity(0.5), Palette.scrim.opacity(0)],
+                center: .bottomLeading, startRadius: 0, endRadius: size.width * 0.75
+            )
+            Group {
+                if let logo = card.logo {
+                    RemoteImage(artwork: logo, contentMode: .fit, alignment: .bottomLeading, size: box, logo: .artwork) { failed in
+                        if failed { title(box) }
+                    }
+                } else {
+                    title(box)
+                }
+            }
+            .frame(width: box.width, height: box.height, alignment: .bottomLeading)
+            .compositingGroup()
+            .shadow(color: Palette.scrim.opacity(0.6), radius: size.height * 0.03, y: size.height * 0.01)
+            .padding(.leading, size.width * 0.05)
+            .padding(.bottom, size.height * 0.13)
+        }
+        .frame(width: size.width, height: size.height)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func title(_ box: CGSize) -> some View {
+        Text(card.title)
+            .font(.system(size: size.height * 0.14, weight: .bold))
+            .foregroundStyle(.white)
+            .lineLimit(2)
+            .minimumScaleFactor(0.6)
+            .multilineTextAlignment(.leading)
+            .frame(width: box.width, height: box.height, alignment: .bottomLeading)
     }
 }
 
