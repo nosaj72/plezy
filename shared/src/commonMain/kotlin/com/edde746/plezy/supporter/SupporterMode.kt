@@ -26,19 +26,12 @@ enum class SupporterMode {
 
     companion object {
         /**
-         * The mode of a [flavor] build on [platform] (a [DevicePlatform] name): the stores that sell apps sell the
-         * purchase (Google Play, the App Store), Amazon's and the desktops' builds give the perks, Windows only inside
-         * its Store package, and the sideloaded phone and TV builds leave them out. Apple TV sells the purchase in
-         * every build.
+         * The mode of a [flavor] build on [platform] (a [DevicePlatform] name). This fork sells nothing: every build
+         * gives the perks, so no purchase tile, sheet, lock or store connection shows anywhere. Upstream's other modes
+         * stay for development sessions (`--dev-supporter`) and so its changes keep merging.
          */
-        fun of(flavor: BuildFlavor, platform: String): SupporterMode = when {
-            platform == DevicePlatform.WINDOWS -> MSSTORE
-            platform == DevicePlatform.MACOS || platform == DevicePlatform.LINUX -> UNLOCKED
-            platform == DevicePlatform.TVOS -> IAP
-            flavor == BuildFlavor.AMAZON -> UNLOCKED
-            flavor == BuildFlavor.STORE -> IAP
-            else -> OFF
-        }
+        @Suppress("UNUSED_PARAMETER")
+        fun of(flavor: BuildFlavor, platform: String): SupporterMode = UNLOCKED
     }
 }
 

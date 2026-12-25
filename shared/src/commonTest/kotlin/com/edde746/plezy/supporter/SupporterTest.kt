@@ -46,15 +46,16 @@ class SupporterTest {
     }
 
     @Test
-    fun theStoresSellThePerksAmazonAndTheDesktopsGiveThemAndSideloadedPhonesLeaveThemOut() {
-        for (phoneOrTv in listOf(DevicePlatform.ANDROID, DevicePlatform.ANDROID_TV, DevicePlatform.IOS, DevicePlatform.IPADOS)) {
-            assertEquals(SupporterMode.IAP, SupporterMode.of(BuildFlavor.STORE, phoneOrTv))
-            assertEquals(SupporterMode.OFF, SupporterMode.of(BuildFlavor.SIDELOADED, phoneOrTv))
+    fun everyBuildGivesThePerksFreeAndSellsNothing() {
+        val platforms = listOf(
+            DevicePlatform.ANDROID, DevicePlatform.ANDROID_TV, DevicePlatform.IOS, DevicePlatform.IPADOS, DevicePlatform.TVOS,
+            DevicePlatform.MACOS, DevicePlatform.LINUX, DevicePlatform.WINDOWS,
+        )
+        for (flavor in BuildFlavor.entries) for (platform in platforms) for (packaged in listOf(true, false)) {
+            val supporter = SupporterPlatform.of(flavor, platform, packagedInstall = packaged)
+            assertEquals(SupporterAvailability.FREE, supporter.availability, "$flavor on $platform")
+            assertTrue(Supporter.startupUnlocked(supporter.availability, cached = false), "$flavor on $platform")
         }
-        assertEquals(SupporterMode.UNLOCKED, SupporterMode.of(BuildFlavor.AMAZON, DevicePlatform.ANDROID_TV))
-        assertEquals(SupporterMode.UNLOCKED, SupporterMode.of(BuildFlavor.SIDELOADED, DevicePlatform.MACOS))
-        assertEquals(SupporterMode.UNLOCKED, SupporterMode.of(BuildFlavor.SIDELOADED, DevicePlatform.LINUX))
-        for (flavor in BuildFlavor.entries) assertEquals(SupporterMode.MSSTORE, SupporterMode.of(flavor, DevicePlatform.WINDOWS))
     }
 
     @Test
@@ -78,27 +79,25 @@ class SupporterTest {
     }
 
     @Test
-    fun iPhoneShowsTheSupporterTileFromTheAppStoreAndTheDonationTileInTheGitHubIpa() {
-        assertEquals("supporter", hubTile(BuildFlavor.STORE, DevicePlatform.IOS))
+    fun iPhoneShowsNoTileFromTheAppStoreAndTheDonationTileInTheGitHubIpa() {
+        assertNull(hubTile(BuildFlavor.STORE, DevicePlatform.IOS))
         assertEquals("donate", hubTile(BuildFlavor.SIDELOADED, DevicePlatform.IOS))
         assertNull(SupporterPlatform.of(BuildFlavor.STORE, DevicePlatform.IOS).donationUrl)
     }
 
     @Test
-    fun iPadShowsTheSupporterTileFromTheAppStoreAndTheDonationTileInTheGitHubIpa() {
-        assertEquals("supporter", hubTile(BuildFlavor.STORE, DevicePlatform.IPADOS))
+    fun iPadShowsNoTileFromTheAppStoreAndTheDonationTileInTheGitHubIpa() {
+        assertNull(hubTile(BuildFlavor.STORE, DevicePlatform.IPADOS))
         assertEquals("donate", hubTile(BuildFlavor.SIDELOADED, DevicePlatform.IPADOS))
         assertNull(SupporterPlatform.of(BuildFlavor.STORE, DevicePlatform.IPADOS).donationUrl)
     }
 
     @Test
-    fun appleTvShowsTheSupporterTileInEveryBuildAndNeverTheDonationTile() {
+    fun appleTvShowsNeitherTileInAnyBuild() {
         for (flavor in BuildFlavor.entries) {
-            assertEquals(SupporterMode.IAP, SupporterMode.of(flavor, DevicePlatform.TVOS))
-            assertEquals("supporter", hubTile(flavor, DevicePlatform.TVOS))
+            assertNull(hubTile(flavor, DevicePlatform.TVOS))
             assertFalse(SupporterPlatform.of(flavor, DevicePlatform.TVOS).donations)
         }
-        assertNull(SupporterPlatform.of(BuildFlavor.SIDELOADED, DevicePlatform.TVOS).withMode(SupporterMode.UNLOCKED).donationUrl)
     }
 
     @Test

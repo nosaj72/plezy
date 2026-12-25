@@ -19,6 +19,7 @@ import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.settings.AppSettings
 import com.edde746.plezy.settings.SettingsMigrations
 import com.edde746.plezy.strings.T
+import com.edde746.plezy.supporter.Supporter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -109,8 +110,8 @@ class RootSession(
         private set
 
     /**
-     * The theme and form factor the app will start in, read from the stored settings (theme, Force TV mode, the cached
-     * Supporter entitlement) once the database is open, for the splash and the startup failure screen; null before then
+     * The theme and form factor the app will start in, read from the stored settings (theme, Force TV mode, whether the
+     * Supporter perks are unlocked) once the database is open, for the splash and the startup failure screen; null before then
      * and when the settings can't be read (those frames then paint the device's default).
      */
     val startupAppearance: StateFlow<Appearance?> get() = mutableStartupAppearance
@@ -268,7 +269,8 @@ class RootSession(
     private suspend fun readStartupAppearance() {
         mutableStartupAppearance.value = try {
             val settings = graph.data.deviceSettings
-            Appearance.of(AppearanceSettings.read(settings), platform.formFactor, settings.value(AppSettings.supporterEntitlementCached))
+            val perks = Supporter.startupUnlocked(platform.supporter.availability, settings.value(AppSettings.supporterEntitlementCached))
+            Appearance.of(AppearanceSettings.read(settings), platform.formFactor, perks)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

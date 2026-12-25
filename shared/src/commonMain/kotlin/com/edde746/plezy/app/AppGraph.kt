@@ -50,7 +50,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Where this build is distributed, which decides what it offers: update checks only where nothing else updates the app
- * ([SIDELOADED]); the Supporter purchase only where a store sells it ([STORE] on Android and Apple).
+ * ([SIDELOADED]). This fork sells no Supporter purchase in any of them.
  * Android and desktop builds take theirs from `-Pplezy.flavor` (settings.gradle.kts), the Apple apps from their
  * Info.plist's `PlezyFlavor` (apple/project.yml's PLEZY_APPLE_FLAVOR).
  */

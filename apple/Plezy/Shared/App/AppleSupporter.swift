@@ -8,9 +8,9 @@ import UIKit
 
 private let log = Logger(subsystem: "com.edde746.plezy", category: "supporter")
 
-/// The Supporter perks on Apple platforms (`AppPlatform.supporter`): the build flavor's (`SupporterPlatform.of`: the App
-/// Store's builds sell them, the Mac's DMG gives them, the GitHub IPA leaves them out), the App Store through StoreKit 2,
-/// and the alternate icons on iPhone, iPad and Apple TV.
+/// The Supporter perks on Apple platforms (`AppPlatform.supporter`): free in every build of this fork
+/// (`SupporterPlatform.of`), with the alternate icons on iPhone, iPad and Apple TV. The App Store billing is used only
+/// in a development session that asks for the purchase (`--dev-supporter iap`).
 @MainActor
 enum AppleSupporter {
     static func platform() -> SupporterPlatform {

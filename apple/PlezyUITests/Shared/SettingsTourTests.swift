@@ -233,23 +233,22 @@ final class SettingsTourTests: PlezyUITestCase {
         #endif
     }
 
-    /// The hub's top tile in the build's own Supporter mode (`--dev-supporter build`): the
-    /// App Store's iPhone, iPad and Apple TV builds (the test build's flavor; Apple TV in every build) sell the perks,
-    /// so the Supporter tile leads the hub; the Mac's DMG gives them free and links to donations instead.
+    /// The hub's top tile in the build's own Supporter mode (`--dev-supporter build`): this fork sells nothing, so no
+    /// build has the Supporter tile; the Mac's DMG links to donations.
     func testSupporterTileFollowsTheBuild() {
         launchDev(settings: ["theme_mode=dark"], arguments: ["--dev-open", "settings", "--dev-server", Self.testServer, "--dev-supporter", "build"])
         require("settings.screen", timeout: 90, "the settings screen")
         let general = require("settings.row.general", "the hub's General row")
         // The hidden tile must not turn up while the hub settles.
         Thread.sleep(forTimeInterval: 2)
+        XCTAssertFalse(element("settings.supporter").exists, "the hub has no Supporter tile")
         #if os(macOS)
-        let shown = "settings.donate", hidden = "settings.supporter"
+        let tile = require("settings.donate", "the hub's donation tile")
+        XCTAssertLessThan(tile.frame.minY, general.frame.minY, "the donation tile comes before General")
         #else
-        let shown = "settings.supporter", hidden = "settings.donate"
+        XCTAssertTrue(general.exists, "General still shows")
+        XCTAssertFalse(element("settings.donate").exists, "the hub has no donation tile")
         #endif
-        let tile = require(shown, "the hub's \(shown) tile")
-        XCTAssertFalse(element(hidden).exists, "the hub has no \(hidden) tile")
-        XCTAssertLessThan(tile.frame.minY, general.frame.minY, "\(shown) comes before General")
         shot("\(platform) settings hub build supporter")
     }
 
