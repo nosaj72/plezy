@@ -249,6 +249,8 @@ targets:
       - target: Plezy-tvOS-TopShelf
     settings:
       base:
+        # This fork's own app ID (upstream's belongs to its team), so it installs beside the App Store's Plezy.
+        PRODUCT_BUNDLE_IDENTIFIER: com.nosaj72.plezy
         # The brand assets hold the layered App Icon and both Top Shelf images; actool writes their Info.plist keys.
         ASSETCATALOG_COMPILER_APPICON_NAME: App Icon & Top Shelf Image
         TARGETED_DEVICE_FAMILY: "3"
@@ -257,7 +259,7 @@ targets:
         INFOPLIST_PREPROCESSOR_DEFINITIONS: PLEZY_TVOS
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         # As the iOS app: team signing for a real Apple TV.
-        DEVELOPMENT_TEAM: G88U5B5783
+        DEVELOPMENT_TEAM: ${PLEZY_TEAM_ID}
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: Apple Development
         CODE_SIGN_ENTITLEMENTS: Plezy/Shared/Plezy-tvOS.entitlements
@@ -276,7 +278,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: PlezyTopShelf
-        PRODUCT_BUNDLE_IDENTIFIER: com.edde746.plezy.TopShelfExtension
+        PRODUCT_BUNDLE_IDENTIFIER: com.nosaj72.plezy.TopShelfExtension
         INFOPLIST_FILE: TopShelf/Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: Plezy Top Shelf
         TARGETED_DEVICE_FAMILY: "3"
@@ -284,7 +286,7 @@ targets:
         # writes the key for the app, not for an extension.
         INFOPLIST_KEY_UIRequiredDeviceCapabilities: arm64
         # As the app's: team signing for a real Apple TV.
-        DEVELOPMENT_TEAM: G88U5B5783
+        DEVELOPMENT_TEAM: ${PLEZY_TEAM_ID}
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: Apple Development
         CODE_SIGN_ENTITLEMENTS: TopShelf/TopShelf.entitlements

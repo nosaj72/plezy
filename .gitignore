@@ -49,3 +49,6 @@ server/Caddyfile
 
 # Python bytecode from the test scripts
 __pycache__/
+
+# This fork: the local Apple team ID (apple/generate.sh)
+/apple/.team-id

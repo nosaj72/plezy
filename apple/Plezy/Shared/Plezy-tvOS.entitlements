@@ -10,7 +10,7 @@ com.edde746.plezy.TopShelfExtension; simulator builds need no profile.
 <dict>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.com.edde746.plezy</string>
+		<string>group.com.nosaj72.plezy</string>
 	</array>
 </dict>
 </plist>
