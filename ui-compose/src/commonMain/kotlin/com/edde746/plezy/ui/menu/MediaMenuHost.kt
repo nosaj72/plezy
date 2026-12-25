@@ -496,4 +496,6 @@ val MenuIcon.vector: ImageVector
         MenuIcon.ARROW_UP -> PlezyIcons.ArrowUpward
         MenuIcon.ARROW_DOWN -> PlezyIcons.ArrowDownward
         MenuIcon.FAVORITE -> PlezyIcons.FavoriteBorder
+        MenuIcon.PIN -> PlezyIcons.PushPinOutline
+        MenuIcon.UNPIN -> PlezyIcons.PushPin
     }

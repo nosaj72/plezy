@@ -1764,6 +1764,8 @@
     "delete": "Delete Playlist",
     "removeItem": "Remove from Playlist",
     "smartPlaylist": "Smart Playlist",
+    "pin": "Pin to Home",
+    "unpin": "Unpin from Home",
     "itemCount": {
       "one": "${n} item",
       "other": "${n} items"

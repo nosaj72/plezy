@@ -118,6 +118,7 @@ import com.edde746.plezy.presentation.home.HomePlaylists
 import com.edde746.plezy.presentation.home.HomeStore
 import com.edde746.plezy.presentation.home.HubDetailStore
 import com.edde746.plezy.presentation.home.KnownLibraryRow
+import com.edde746.plezy.presentation.home.PinnedPlaylists
 import com.edde746.plezy.presentation.home.librariesAnswer
 import com.edde746.plezy.presentation.home.remembered
 import com.edde746.plezy.presentation.home.shortcut
@@ -468,6 +469,14 @@ class AppSession(
             ),
         load = { id -> graph.data.profileSettings.value(profileUserScope(id), ProfileSettings.homeLibraryRow)?.map { it.shortcut() } },
         save = { id, libraries -> graph.data.profileSettings.set(profileUserScope(id), ProfileSettings.homeLibraryRow, libraries.map { it.remembered() }) },
+        scope = scope,
+    )
+
+    /** The playlists the active profile pinned to the start of Home's playlists rows. */
+    private val pinnedPlaylists = PinnedPlaylists(
+        profiles.activeId.stateIn(scope, SharingStarted.Eagerly, profiles.active.value?.id),
+        stored = { id -> graph.data.profileSettings.observe(profileUserScope(id), ProfileSettings.pinnedPlaylists) },
+        save = { id, keys -> graph.data.profileSettings.set(profileUserScope(id), ProfileSettings.pinnedPlaylists, keys) },
         scope = scope,
     )
 
@@ -1187,7 +1196,8 @@ class AppSession(
             isOffline = { servers.offlineMode.isOffline.value },
             hasMultipleProfiles = { profiles.profiles.value.size > 1 },
             fresh = servers.watchState::apply,
-            watchStateChanges = servers.watchState.changes,
+            // A pin changes what the menus offer too.
+            watchStateChanges = merge(servers.watchState.changes, pinnedPlaylists.state.map {}),
             watchActions = servers.watchActions,
             deletions = servers.deletions,
             libraryRefresh = servers.libraryRefresh,
@@ -1202,7 +1212,7 @@ class AppSession(
                 }
             },
             scope = scope,
-            providers = listOf(MusicMenuEntries { musicScreens }) + downloads?.let { downloads ->
+            providers = listOf(MusicMenuEntries { musicScreens }, pinnedPlaylists) + downloads?.let { downloads ->
                 listOf(MenuSlot.DOWNLOADS, MenuSlot.LIST_DOWNLOADS).map { DownloadMenuEntries(downloads.controller, downloads.detail, servers.manager::client, it) }
             }.orEmpty() + trackerMenuEntries() + MetadataMenuEntries { metadata },
             playAudioPlaylist = { playlist, shuffle, startIndex ->
@@ -1400,6 +1410,7 @@ class AppSession(
                 // As the sidebar's library rows.
                 selectLibrary = ::pickLibrary,
                 parentScope = scope,
+                pinnedPlaylists = pinnedPlaylists.state,
             )
         }, HomeStore::close)
     }

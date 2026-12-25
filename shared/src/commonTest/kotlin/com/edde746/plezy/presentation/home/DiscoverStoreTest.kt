@@ -51,6 +51,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -171,6 +173,10 @@ private class Fixture(val test: TestScope, profileId: String? = "profile-a", wit
     var awaitPlaybackReports: suspend () -> Unit = {}
     val store: DiscoverStore
     val libraryRefresh = LibraryRefreshNotifier()
+
+    /** Each profile's stored playlist pins, and the profile whose pins Home shows. */
+    val pins = MutableStateFlow<Map<String, List<String>?>>(emptyMap())
+    val pinProfile = MutableStateFlow<String?>("profile-a")
 
     /** Where the Home built over this store navigates, once built. */
     lateinit var navigator: PlezyNavigator
@@ -1654,6 +1660,49 @@ class HomeStoreTest {
     }
 
     @Test
+    fun pinnedPlaylistsLeadTheRowInTheOrderPinnedForTheirProfileOnly() = runTest {
+        val f = Fixture(this)
+        f.server.playlists = { (1..4).map { playlist("$it") } }
+        f.store.load().await()
+        val home = home(f)
+        runCurrent()
+        val row = home.state.value.hubs.first().id
+        fun menuOf(id: String) = f.menu.peek { home.menu(row, "server_1:$id") }!!.entries.map { it.id }
+        fun pick(id: String, entry: String) {
+            f.menu.selectPeeked({ home.menu(row, "server_1:$id") }, entry)
+            runCurrent()
+        }
+        assertEquals(listOf("play", "shuffle", "pin", "delete"), menuOf("3"))
+
+        pick("3", "pin")
+        pick("2", "pin")
+        assertEquals(listOf("3", "2", "1", "4").map { "server_1:$it" }, home.playlistCards)
+        assertEquals(listOf("play", "shuffle", "unpin", "delete"), menuOf("3"))
+
+        // The other profile has pins of its own.
+        f.pinProfile.value = "profile-b"
+        runCurrent()
+        assertEquals((1..4).map { "server_1:$it" }, home.playlistCards)
+        f.pinProfile.value = "profile-a"
+        runCurrent()
+
+        pick("3", "unpin")
+        assertEquals(listOf("2", "1", "3", "4").map { "server_1:$it" }, home.playlistCards)
+        pick("2", "unpin")
+        assertEquals((1..4).map { "server_1:$it" }, home.playlistCards)
+        assertNull(f.pins.value["profile-a"])
+    }
+
+    @Test
+    fun onlyVideoPlaylistsOfferAPin() = runTest {
+        val f = Fixture(this)
+        home(f)
+        fun offers(type: String) = f.menu.peek { f.menu.open(playlist("1").copy(playlistType = type)) }!!.entries.any { it.id == "pin" }
+        assertTrue(offers("video"))
+        assertFalse(offers("audio"))
+    }
+
+    @Test
     fun playlistsWaitForTheProfileBinder() = runTest {
         val f = Fixture(this)
         f.server.playlists = { listOf(playlist("1")) }
@@ -1683,6 +1732,7 @@ class HomeStoreTest {
     ): HomeStore {
         val navigator = PlezyNavigator(Route.Home)
         f.navigator = navigator
+        val pinned = PinnedPlaylists(f.pinProfile, { id -> f.pins.map { it[id] } }, { id, keys -> f.pins.update { it + (id to keys) } }, scope)
         val menu = MediaMenu(
             navigator = navigator,
             client = clients::client,
@@ -1701,6 +1751,7 @@ class HomeStoreTest {
             play = {},
             launchQueue = { throw AssertionError("no queue launch expected") },
             scope = backgroundScope,
+            providers = listOf(pinned),
             continueWatchingCopiesOf = f.store::continueWatchingCopiesOf,
         )
         f.menu = menu
@@ -1717,7 +1768,7 @@ class HomeStoreTest {
         )
         return HomeStore(
             MutableStateFlow(f.store), { null }, MutableStateFlow(CardOptions()), MutableStateFlow(false), watchState, actions, navigator,
-            row, selectLibrary, scope,
+            row, selectLibrary, scope, pinned.state,
         )
     }
 }

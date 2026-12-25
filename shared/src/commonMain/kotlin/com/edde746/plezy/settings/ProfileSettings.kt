@@ -63,6 +63,9 @@ object ProfileSettings {
      */
     val homeLibraryRow = ProfileSetting<List<RememberedLibrary>?>("home_library_row", null, ListSerializer(RememberedLibrary.serializer()).nullable)
 
+    /** The playlists pinned to the start of Home's playlists rows, by global key, in the order they were pinned. */
+    val pinnedPlaylists = ProfileSetting<List<String>?>("pinned_playlists", null, ListSerializer(String.serializer()).nullable)
+
     /** Watch-together rooms joined or created: `{code, relayScope, name?, lastUsed}`, at most 20. */
     val watchTogetherRecentRooms = ProfileSetting<JsonArray?>("watch_together_recent_rooms", null, JsonArray.serializer().nullable)
 

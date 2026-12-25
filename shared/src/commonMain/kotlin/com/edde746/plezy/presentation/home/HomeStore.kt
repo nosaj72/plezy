@@ -118,9 +118,9 @@ fun homeLoadingShelves(libraries: List<LibraryShortcutUi>): List<CardShape> {
 /**
  * Home's screen state over the active profile's [DiscoverStore] ([discover] follows profile switches): the rows as
  * cards under the card settings ([cardOptions]), the server's name after a hub's title when [showServerName] is on or
- * the hubs come from several servers, the servers' video playlists above the hubs ([HomePlaylists]; a card opens the
- * playlist's screen, which plays it in order or shuffled), the chip row's libraries ([libraryRow]), and what the screen
- * does: open a card ([open], Continue Watching's play directly), View all ([openHub]), Refresh ([refresh], a failure as
+ * the hubs come from several servers, the servers' video playlists above the hubs ([HomePlaylists], the
+ * [pinnedPlaylists] first; a card opens the playlist's screen, which plays it in order or shuffled), the chip row's
+ * libraries ([libraryRow]), and what the screen does: open a card ([open], Continue Watching's play directly), View all ([openHub]), Refresh ([refresh], a failure as
  * [HomeUiState.message], [refreshing] until it ends), the card's menu ([menu]), a library's shortcut ([openLibrary], as
  * the sidebar's library rows: [selectLibrary]). Its [state] starts from its sources' current values, so Home's first
  * frame is as whole as they are. Main thread only; [close] ends it.
@@ -137,18 +137,21 @@ class HomeStore(
     libraryRow: StateFlow<LibraryRow>,
     private val selectLibrary: (globalKey: String) -> Unit,
     parentScope: CoroutineScope,
+    pinnedPlaylists: StateFlow<List<String>> = MutableStateFlow(emptyList()),
 ) {
     private val scope = parentScope.childScope()
 
     /** What Home shows of the active profile's servers. */
     private data class Content(val discover: DiscoverState, val playlists: Map<ServerId, List<MediaPlaylist>>)
 
+    private val pinned = pinnedPlaylists
+
     private val data: Flow<Content> = discover.flatMapLatest { store ->
         val rows = store.state.flatMapLatest { state ->
             // Continue Watching's and the hubs' progress and watched marks follow the watch-state overlay between fetches.
             watchState?.freshWatchState(state.onDeck + state.hubs.flatMap { it.items })?.map(state::withItems) ?: flowOf(state)
         }
-        combine(rows, store.playlists?.state ?: flowOf(emptyMap()), ::Content)
+        combine(rows, store.playlists?.state ?: flowOf(emptyMap()), pinned, ::content)
     }
     private val mutableMessage = MutableStateFlow<String?>(null)
     private val mutableRefreshing = MutableStateFlow(false)
@@ -178,7 +181,10 @@ class HomeStore(
         return current.onDeck.firstOrNull { it.globalKey == cardId } ?: current.hubs.firstNotNullOfOrNull { hub -> hub.items.firstOrNull { it.globalKey == cardId } }
     }
 
-    private fun currentContent() = discover.value.let { Content(it.state.value, it.playlists?.state?.value.orEmpty()) }
+    private fun currentContent() = discover.value.let { content(it.state.value, it.playlists?.state?.value.orEmpty(), pinned.value) }
+
+    private fun content(discover: DiscoverState, playlists: Map<ServerId, List<MediaPlaylist>>, pinned: List<String>) =
+        Content(discover, playlists.mapValues { (_, items) -> items.pinnedFirst(pinned) })
 
     /** The playlist behind the card [cardId] of the row [hubId]; null when that is no playlists row. */
     private fun playlist(hubId: String, cardId: String): MediaPlaylist? =
