@@ -3,7 +3,7 @@ import PlezyKit
 
 /// Home's shortcuts on every Apple platform: under Continue Watching (at the top without
 /// it) and above the hubs, in every state of Home (loading, failed, empty), so Home's actions are always reachable. In
-/// Compose's order: Watch Together (with the room's participant count), a chip per visible library in the libraries'
+/// Compose's order: Watch Together (with the room's participant count; on Apple TV only while in a room), a chip per visible library in the libraries'
 /// order where no sidebar lists them (iPhone, an iPad window of compact width, Apple TV; `libraries`: its kind's
 /// symbol, as the sidebar has it, its title and, beside a namesake on another server, its server's name; it opens the
 /// library in Libraries, `onOpenLibrary`), Server Tasks where they show, Refresh on Apple TV (iPhone and iPad pull to
@@ -11,7 +11,7 @@ import PlezyKit
 /// in an iPad window of compact width (iPhone's tab bar ends in the profile's tab; iPad and the Mac have it at the
 /// sidebar's foot). Live TV and Downloads are destinations of the tab bar or sidebar, not chips here. One line of chips
 /// (`ShortcutChip`) from the shelves' leading edge, scrolling sideways; on Apple TV a focus section that lands on its
-/// first chip (Watch Together), so Down from Continue Watching and Up from the shelf under it reach it. The row
+/// first chip, so Down from Continue Watching and Up from the shelf under it reach it. The row
 /// shows whole, once `shown` (`HomeUiState.shortcutsShown`), its place kept meanwhile and nothing in it shown, focused or
 /// read: chips arriving one by one (the libraries) would push the row's chips along. Accessibility identifiers
 /// `home.shortcuts` (the row), each chip's `home.<action>` and the libraries' `home.library.<i>`.
@@ -46,13 +46,15 @@ struct HomeShortcuts: View {
         SideScroll {
             HStack(spacing: formFactor == .tv ? 16 : 8) {
                 let room = app.watchToolbar.state
-                ShortcutChip(
-                    title: room.badge.map { "\(room.label) · \($0)" } ?? room.label,
-                    systemImage: room.inSession ? "person.2.fill" : "person.2", id: "home.watchTogether"
-                ) {
-                    app.navigator.navigate(route: RouteWatchTogether.shared)
+                if showsWatchTogether {
+                    ShortcutChip(
+                        title: room.badge.map { "\(room.label) · \($0)" } ?? room.label,
+                        systemImage: room.inSession ? "person.2.fill" : "person.2", id: "home.watchTogether"
+                    ) {
+                        app.navigator.navigate(route: RouteWatchTogether.shared)
+                    }
+                    .shortcutFocus(focus, Self.watchTogetherKey)
                 }
-                .shortcutFocus(focus, Self.watchTogetherKey)
                 ForEach(Array(shownLibraries.enumerated()), id: \.element.globalKey) { index, library in
                     ShortcutChip(
                         title: library.serverName.map { "\(library.title) · \($0)" } ?? library.title,
@@ -65,6 +67,7 @@ struct HomeShortcuts: View {
                 ServerTasksButton(app: app)
                 #if os(tvOS)
                 ShortcutChip(title: T.shared.common.refresh, systemImage: "arrow.clockwise", id: "home.refresh", action: onRefresh)
+                    .shortcutFocus(focus, Self.refreshKey)
                 HomeUserMenu(app: app)
                 #elseif os(iOS)
                 if formFactor == .compact, UIDevice.current.userInterfaceIdiom == .pad { HomeUserMenu(app: app) }
@@ -83,7 +86,7 @@ struct HomeShortcuts: View {
         .accessibilityHidden(!shown)
         .shelfFocusSection()
         #if os(tvOS)
-        .defaultFocus(focus, Self.watchTogetherKey, priority: .userInitiated)
+        .defaultFocus(focus, firstKey, priority: .userInitiated)
         #endif
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("home.shortcuts")
@@ -104,7 +107,23 @@ struct HomeShortcuts: View {
     /// The libraries the row has a chip for: none where the sidebar lists them.
     private var shownLibraries: [LibraryShortcutUi] { sidebarListsLibraries ? [] : libraries }
 
+    /// Watch Together has a chip: on Apple TV only in a room, to get back to it or leave it.
+    private var showsWatchTogether: Bool {
+        #if os(tvOS)
+        app.watchToolbar.state.inSession
+        #else
+        true
+        #endif
+    }
+
+    /// The row's first chip with a key: Watch Together, else the first library, else Refresh.
+    private var firstKey: String {
+        if showsWatchTogether { return Self.watchTogetherKey }
+        return shownLibraries.first.map { Self.libraryKey($0.globalKey) } ?? Self.refreshKey
+    }
+
     private static let watchTogetherKey = "shortcut:watchTogether"
+    private static let refreshKey = "shortcut:refresh"
     private static func libraryKey(_ globalKey: String) -> String { "shortcut:library:\(globalKey)" }
 }
 
