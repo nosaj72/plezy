@@ -102,6 +102,10 @@ struct LaunchView: View {
     /// The interface language: the strings are read as the views build, so a new language builds every view again, and
     /// a right-to-left language lays out right to left.
     @State private var language = StoreObserver(InterfaceLocale.shared.tag)
+    #if os(tvOS)
+    /// This fork's logo, over the app as it starts.
+    @State private var showsLogo = StartupLogoOverlay.plays
+    #endif
 
     var body: some View {
         let tag = language.state as String
@@ -142,6 +146,13 @@ struct LaunchView: View {
         .offersExternalScreen()
         #endif
         .background(Palette.background)
+        #if os(tvOS)
+        .overlay {
+            if showsLogo {
+                StartupLogoOverlay(onEnd: endLogo).transition(.opacity)
+            }
+        }
+        #endif
         #if os(macOS)
         // The shared core's foreground on the Mac: the window's phase, inactive counting as background, and the app's
         // own activation, as the scene stays active while another app is frontmost; the window's occlusion, reported
@@ -181,11 +192,23 @@ struct LaunchView: View {
         // The URLs the app is asked to open (the Info.plist's `plezy` URL type), and in a DEBUG dev session the
         // development links (`AppModel.followDevLink`). On the Mac a link that starts the app opens its window and
         // arrives here too.
-        .onOpenURL { url in launch.openLink(url.absoluteString) }
+        .onOpenURL { url in
+            #if os(tvOS)
+            // A link, as from the Top Shelf, goes straight to what it opens.
+            endLogo()
+            #endif
+            launch.openLink(url.absoluteString)
+        }
     }
 }
 
 extension LaunchView {
+    #if os(tvOS)
+    private func endLogo() {
+        withAnimation(.easeOut(duration: 0.35)) { showsLogo = false }
+    }
+    #endif
+
     /// Whether the app is in use: its scene active and, on the Mac, the app frontmost.
     private var appActive: Bool {
         #if os(macOS)
