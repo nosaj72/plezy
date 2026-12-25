@@ -5,19 +5,23 @@ import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.MediaHub
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.MediaItem
+import com.edde746.plezy.model.MediaPlaylist
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.presentation.browse.CardOptions
+import com.edde746.plezy.presentation.browse.HubIcon
 import com.edde746.plezy.presentation.browse.HubUi
 import com.edde746.plezy.presentation.browse.MenuPlace
 import com.edde746.plezy.presentation.browse.LoadState
 import com.edde746.plezy.presentation.browse.MediaActions
 import com.edde746.plezy.presentation.layout.CardShape
+import com.edde746.plezy.presentation.browse.hubKey
 import com.edde746.plezy.presentation.browse.toCardUi
 import com.edde746.plezy.presentation.browse.toHubUi
 import com.edde746.plezy.presentation.layout.hubShape
 import com.edde746.plezy.presentation.navigation.PlezyNavigator
 import com.edde746.plezy.presentation.navigation.Route
 import com.edde746.plezy.presentation.navigation.TopLevelDestination
+import com.edde746.plezy.presentation.navigation.playlistRoute
 import com.edde746.plezy.servers.DEFAULT_HUB_LIBRARY_KINDS
 import com.edde746.plezy.servers.WatchStateStore
 import com.edde746.plezy.servers.childScope
@@ -45,7 +49,9 @@ import kotlinx.coroutines.launch
  * @param load LOADING while Continue Watching is on its way and nothing shows (a spinner), ERROR when the first load
  *   failed (with [error], the failure's own text, and Retry), EMPTY when both halves loaded nothing.
  * @param continueWatching Continue Watching's row (Home's first shelf), null while empty.
- * @param hubsLoading the hubs are on their way with none shown: loading shelves.
+ * @param hubs the shelves under Home's shortcuts: each server's video playlists ([HomePlaylists]), then the servers'
+ *   hubs.
+ * @param hubsLoading the servers' hubs are on their way with none shown: loading shelves.
  * @param failedServers the servers Home shows without, as a notice with Retry above the hubs ([DiscoverState.failedServerIds],
  *   coming with the rows that leave them out); null when none failed or outside CONTENT.
  * @param retrying a pass is under way while [failedServers] shows: its Retry's spinner.
@@ -74,9 +80,15 @@ data class HomeUiState(
     val shortcutsShown: Boolean = true,
     val loadingHubs: List<CardShape> = emptyList(),
 ) {
-    /** Every row in order: Continue Watching, then the hubs. */
+    /** Every row in order: Continue Watching, then the playlists and the hubs. */
     val rows: List<HubUi> get() = listOfNotNull(continueWatching) + hubs
+
+    /** Whether the row [hubId] has a View all, however wide it is: a playlists row holds every playlist already. */
+    fun hasViewAll(hubId: String): Boolean = !hubId.endsWith(PLAYLISTS_ROW)
 }
+
+/** The playlists rows' id, under their server's ([hubKey]). */
+private const val PLAYLISTS_ROW = "home_playlists"
 
 /** The hubs' loading shelves where the libraries tell nothing of the rows to come. */
 private val GENERIC_LOADING_SHELVES = List(3) { CardShape.POSTER }
@@ -106,8 +118,9 @@ fun homeLoadingShelves(libraries: List<LibraryShortcutUi>): List<CardShape> {
 /**
  * Home's screen state over the active profile's [DiscoverStore] ([discover] follows profile switches): the rows as
  * cards under the card settings ([cardOptions]), the server's name after a hub's title when [showServerName] is on or
- * the hubs come from several servers, the chip row's libraries ([libraryRow]), and what the screen does: open a card
- * ([open], Continue Watching's play directly), View all ([openHub]), Refresh ([refresh], a failure as
+ * the hubs come from several servers, the servers' video playlists above the hubs ([HomePlaylists]; a card opens the
+ * playlist's screen, which plays it in order or shuffled), the chip row's libraries ([libraryRow]), and what the screen
+ * does: open a card ([open], Continue Watching's play directly), View all ([openHub]), Refresh ([refresh], a failure as
  * [HomeUiState.message], [refreshing] until it ends), the card's menu ([menu]), a library's shortcut ([openLibrary], as
  * the sidebar's library rows: [selectLibrary]). Its [state] starts from its sources' current values, so Home's first
  * frame is as whole as they are. Main thread only; [close] ends it.
@@ -127,11 +140,15 @@ class HomeStore(
 ) {
     private val scope = parentScope.childScope()
 
-    private val data: Flow<DiscoverState> = discover.flatMapLatest { store ->
-        store.state.flatMapLatest { state ->
+    /** What Home shows of the active profile's servers. */
+    private data class Content(val discover: DiscoverState, val playlists: Map<ServerId, List<MediaPlaylist>>)
+
+    private val data: Flow<Content> = discover.flatMapLatest { store ->
+        val rows = store.state.flatMapLatest { state ->
             // Continue Watching's and the hubs' progress and watched marks follow the watch-state overlay between fetches.
             watchState?.freshWatchState(state.onDeck + state.hubs.flatMap { it.items })?.map(state::withItems) ?: flowOf(state)
         }
+        combine(rows, store.playlists?.state ?: flowOf(emptyMap()), ::Content)
     }
     private val mutableMessage = MutableStateFlow<String?>(null)
     private val mutableRefreshing = MutableStateFlow(false)
@@ -146,7 +163,7 @@ class HomeStore(
     private var shortcutsShown = false
 
     val state: StateFlow<HomeUiState> = combine(data, cardOptions, showServerName, mutableMessage, libraryRow, ::uiState)
-        .stateIn(scope, SharingStarted.Eagerly, uiState(discover.value.state.value, cardOptions.value, showServerName.value, null, libraryRow.value))
+        .stateIn(scope, SharingStarted.Eagerly, uiState(currentContent(), cardOptions.value, showServerName.value, null, libraryRow.value))
 
     init {
         // Home in view again (its tab, the player or a screen over it closing), or picked again while it shows: stale
@@ -161,20 +178,32 @@ class HomeStore(
         return current.onDeck.firstOrNull { it.globalKey == cardId } ?: current.hubs.firstNotNullOfOrNull { hub -> hub.items.firstOrNull { it.globalKey == cardId } }
     }
 
-    /** Opens the card [cardId] of the row [hubId]; Continue Watching's play directly. */
+    private fun currentContent() = discover.value.let { Content(it.state.value, it.playlists?.state?.value.orEmpty()) }
+
+    /** The playlist behind the card [cardId] of the row [hubId]; null when that is no playlists row. */
+    private fun playlist(hubId: String, cardId: String): MediaPlaylist? =
+        currentContent().playlists.entries.firstOrNull { (server, _) -> playlistsRowId(server) == hubId }?.value?.firstOrNull { it.globalKey == cardId }
+
+    /** Opens the card [cardId] of the row [hubId]; Continue Watching's play directly, a playlist's opens its screen. */
     fun open(hubId: String, cardId: String) {
+        playlist(hubId, cardId)?.let { playlist ->
+            val server = ServerId.tryParse(playlist.serverId) ?: return
+            return navigator.navigate(playlistRoute(server, playlist.id, playlist.playlistType))
+        }
         val item = item(cardId) ?: return
         actions.open(item, playDirectly = hubId == CONTINUE_WATCHING_ID)
     }
 
-    /** Opens the row [hubId]'s View all. */
+    /** Opens the row [hubId]'s View all ([HomeUiState.hasViewAll]). */
     fun openHub(hubId: String) {
+        if (!state.value.hasViewAll(hubId)) return
         val hub = state.value.rows.firstOrNull { it.id == hubId } ?: return
         navigator.navigate(Route.HubDetail(hubId, hub.title))
     }
 
     /** Opens the menu of the card [cardId] of the row [hubId] ([MediaActions.menu]). */
     fun menu(hubId: String, cardId: String) {
+        playlist(hubId, cardId)?.let { return actions.menu.open(it) }
         val item = item(cardId) ?: return
         actions.menu.open(item, MenuPlace(continueWatching = hubId == CONTINUE_WATCHING_ID))
     }
@@ -210,15 +239,19 @@ class HomeStore(
 
     fun close() = scope.cancel()
 
-    private fun uiState(data: DiscoverState, options: CardOptions, showServerName: Boolean, message: String?, row: LibraryRow): HomeUiState {
+    private fun uiState(content: Content, options: CardOptions, showServerName: Boolean, message: String?, row: LibraryRow): HomeUiState {
         if (row.settled) shortcutsShown = true
+        val data = content.discover
         val continueWatching = continueWatchingRow(data.onDeck, data.hasMoreContinueWatching, options)
         val spansServers = data.hubs.mapNotNull { it.serverId }.toSet().size > 1
         val hubs = data.hubs.map { hub ->
             val ui = hub.toHubUi(hub.serverId?.let { ServerId.tryParse(it) }?.let(clients), options)
             if ((showServerName || spansServers) && hub.serverName != null) ui.copy(serverName = hub.serverName) else ui
         }.filter { it.items.isNotEmpty() }
-        val nothing = data.onDeck.isEmpty() && data.hubs.isEmpty()
+        val noRows = data.onDeck.isEmpty() && data.hubs.isEmpty()
+        // Not before Continue Watching's first answer, whose place above them would come in late.
+        val playlists = if (data.isLoading && noRows) emptyList() else playlistRows(content.playlists, showServerName || spansServers)
+        val nothing = noRows && playlists.isEmpty()
         val load = when {
             data.onDeckLoad == DiscoverLoad.ERROR -> LoadState.ERROR
             data.isLoading && nothing -> LoadState.LOADING
@@ -231,7 +264,7 @@ class HomeStore(
         return HomeUiState(
             load = load,
             continueWatching = continueWatching,
-            hubs = hubs,
+            hubs = if (load == LoadState.CONTENT) playlists + hubs else hubs,
             hubsLoading = data.areHubsLoading && hubs.isEmpty(),
             error = if (load == LoadState.ERROR) data.error ?: T.errors.unableToLoad(T.discover.title) else null,
             failedServers = failedServers,
@@ -241,6 +274,22 @@ class HomeStore(
             loadingShape = if (options.episodePosterMode == EpisodePosterMode.EPISODE_THUMBNAIL) CardShape.WIDE else CardShape.POSTER,
             shortcutsShown = shortcutsShown,
             loadingHubs = if (row.settled) homeLoadingShelves(row.libraries) else emptyList(),
+        )
+    }
+
+    /**
+     * A row for each server's playlists, named after its server when several have one or [showServerName] is on. Square
+     * cards: Plex's playlist art is square, and a poster would crop its sides.
+     */
+    private fun playlistRows(playlists: Map<ServerId, List<MediaPlaylist>>, showServerName: Boolean): List<HubUi> = playlists.map { (server, items) ->
+        val client = clients(server)
+        HubUi(
+            id = playlistsRowId(server),
+            title = T.playlists.title,
+            items = items.map { it.toCardUi(client, CardShape.SQUARE) },
+            shape = CardShape.SQUARE,
+            serverName = items.first().serverName.takeIf { showServerName || playlists.size > 1 },
+            icon = HubIcon.PLAYLIST_PLAY,
         )
     }
 
@@ -270,6 +319,9 @@ class HomeStore(
         const val CONTINUE_WATCHING_ID = "continue_watching"
 
         private const val TAG = "Home"
+
+        /** The row id of [server]'s playlists. */
+        internal fun playlistsRowId(server: ServerId): String = hubKey(server.value, PLAYLISTS_ROW)
 
         /** Continue Watching as a hub ([HubDetailStore]'s preview): mixed kinds, more when the row had more. */
         fun continueWatchingHub(onDeck: List<MediaItem>, more: Boolean): MediaHub = MediaHub(

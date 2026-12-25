@@ -258,7 +258,7 @@ internal fun HomeContent(
                     seeAllModifier = Modifier.rememberFocus(memory, "seeAll:${hub.id}"),
                     onCardClick = { actions.open(hub, it) },
                     onCardLongClick = { actions.menu(hub, it) },
-                    onViewAll = { actions.viewAll(hub) },
+                    onViewAll = if (state.hasViewAll(hub.id)) ({ actions.viewAll(hub) }) else null,
                 )
             }
         }

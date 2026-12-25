@@ -114,6 +114,7 @@ import com.edde746.plezy.presentation.playlists.PlaylistDetailStore
 import com.edde746.plezy.presentation.browse.hubKey
 import com.edde746.plezy.presentation.browse.toCardUi
 import com.edde746.plezy.presentation.home.DiscoverStore
+import com.edde746.plezy.presentation.home.HomePlaylists
 import com.edde746.plezy.presentation.home.HomeStore
 import com.edde746.plezy.presentation.home.HubDetailStore
 import com.edde746.plezy.presentation.home.KnownLibraryRow
@@ -1471,6 +1472,13 @@ class AppSession(
         parentScope = scope,
         watchState = servers.watchState,
         awaitPlaybackReports = playbacks::awaitEnded,
+        playlists = HomePlaylists(
+            servers.manager,
+            isProfileBinding = { profiles.bindState.value.unsettled },
+            parentScope = scope,
+            refreshes = servers.libraryRefresh.events,
+            removals = servers.removals.events,
+        ),
     )
 
     /** Where the sign-in, profile and connection screens lead, and the PIN they ask for ([Onboarding.pin]). */

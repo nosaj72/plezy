@@ -12,7 +12,9 @@ import com.edde746.plezy.model.LibraryChangeEvent
 import com.edde746.plezy.model.MediaHub
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
+import com.edde746.plezy.model.LibraryPage
 import com.edde746.plezy.model.MediaLibrary
+import com.edde746.plezy.model.MediaPlaylist
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.browse.LoadState
@@ -103,6 +105,9 @@ private fun hub(id: String, serverId: String = "server_1", identifier: String? =
     serverId = serverId,
 )
 
+private fun playlist(id: String, serverId: String = "server_1", smart: Boolean = false) =
+    MediaPlaylist(id, BackendKind.PLEX, title = "Playlist $id", playlistType = "video", smart = smart, leafCount = 3, serverId = serverId, serverName = "Server $serverId")
+
 private val cancelled = MediaServerHttpException(MediaServerHttpErrorType.CANCELLED, "client closed")
 
 /** A Plex server with global hubs: on-deck answers [onDeck], hubs [hubs]; each can be held at a gate. */
@@ -110,6 +115,7 @@ private class Server(id: String) {
     val backend = FakeMediaBackend(id)
     var onDeck: () -> List<MediaItem> = { emptyList() }
     var hubs: () -> List<MediaHub> = { emptyList() }
+    var playlists: () -> List<MediaPlaylist> = { emptyList() }
     var onDeckGate: CompletableDeferred<Unit>? = null
     var hubGate: CompletableDeferred<Unit>? = null
     val onDeckStarted = CompletableDeferred<Unit>()
@@ -131,6 +137,11 @@ private class Server(id: String) {
             hubStarted.complete(Unit)
             hubGate?.await()
             hubs()
+        }
+        backend.playlistsPage = { type, start, size ->
+            assertEquals("video", type)
+            val all = playlists()
+            LibraryPage(all.drop(start).take(size ?: all.size), all.size, start)
         }
         backend.items = { item }
         backend.externalIds = { ExternalIds() }
@@ -159,6 +170,10 @@ private class Fixture(val test: TestScope, profileId: String? = "profile-a", wit
     /** Waits for the last reports of the playbacks that ended ([DiscoverStore]'s awaitPlaybackReports). */
     var awaitPlaybackReports: suspend () -> Unit = {}
     val store: DiscoverStore
+    val libraryRefresh = LibraryRefreshNotifier()
+
+    /** Where the Home built over this store navigates, once built. */
+    lateinit var navigator: PlezyNavigator
 
     /** The item menu of the Home [HomeStoreTest] builds over this store, once built. */
     lateinit var menu: MediaMenu
@@ -183,6 +198,7 @@ private class Fixture(val test: TestScope, profileId: String? = "profile-a", wit
             pacing = DiscoverPacing(debounce = 40.milliseconds, blockedRetry = 40.milliseconds, cooldown = 0.milliseconds),
             removals = removals.events,
             awaitPlaybackReports = { awaitPlaybackReports() },
+            playlists = HomePlaylists(online, { binding }, scope, libraryRefresh.events, removals.events),
         )
     }
 
@@ -1558,6 +1574,101 @@ class HomeStoreTest {
         assertEquals(listOf(listOf("server_1:ep-1")), shown.distinct())
     }
 
+    private val HomeStore.playlistCards get() = state.value.hubs.filter { it.title == T.playlists.title }.flatMap { row -> row.items.map { it.id } }
+
+    @Test
+    fun aServersVideoPlaylistsShowInARowAboveTheHubsAndOpenTheirScreen() = runTest {
+        val f = Fixture(this)
+        f.server.onDeck = { listOf(item("ep-1")) }
+        f.server.hubs = { listOf(hub("hub-1")) }
+        // More than one page.
+        f.server.playlists = { (1..201).map { playlist("$it", smart = it == 2) } }
+        f.store.load().await()
+        val home = home(f)
+        runCurrent()
+
+        val row = home.state.value.hubs.first()
+        assertEquals(listOf(T.playlists.title, "hub-1"), home.state.value.hubs.map { it.title })
+        assertEquals((1..201).map { "server_1:$it" }, row.items.map { it.id })
+        assertNull(row.serverName)
+        assertEquals(CardShape.SQUARE, row.shape)
+        // It holds every playlist: no View all, which has no screen for it.
+        assertEquals(listOf(false, true), home.state.value.hubs.map { home.state.value.hasViewAll(it.id) })
+        home.openHub(row.id)
+        assertEquals(Route.Home, f.navigator.backStack.value.last())
+
+        home.open(row.id, "server_1:2")
+        assertEquals(Route.PlaylistDetail(ServerId("server_1"), "2"), f.navigator.backStack.value.last())
+    }
+
+    @Test
+    fun thePlaylistsRowIsMissingWithoutPlaylistsAndIsContentOnItsOwn() = runTest {
+        val f = Fixture(this)
+        f.store.load().await()
+        val home = home(f)
+        runCurrent()
+        assertEquals(LoadState.EMPTY, home.state.value.load)
+        assertEquals(emptyList(), home.state.value.hubs)
+
+        f.server.playlists = { listOf(playlist("1")) }
+        f.libraryRefresh.notifyPlaylistsChanged()
+        runCurrent()
+        assertEquals(LoadState.CONTENT, home.state.value.load)
+        assertEquals(listOf("server_1:1"), home.playlistCards)
+    }
+
+    @Test
+    fun aServerFailingKeepsThePlaylistsItShowed() = runTest {
+        val f = Fixture(this)
+        val second = f.add("server_2")
+        f.server.playlists = { listOf(playlist("1")) }
+        second.playlists = { listOf(playlist("1", "server_2")) }
+        f.store.load().await()
+        val home = home(f)
+        runCurrent()
+        assertEquals(listOf("Server server_1", "Server server_2"), home.state.value.hubs.map { it.serverName })
+
+        f.server.playlists = { throw cancelled }
+        second.playlists = { listOf(playlist("2", "server_2")) }
+        home.refresh()
+        runCurrent()
+        assertEquals(listOf("server_1:1", "server_2:2"), home.playlistCards)
+    }
+
+    @Test
+    fun aDeletedPlaylistLeavesAtOnceAndComesBackWhenTheServerRefuses() = runTest {
+        val f = Fixture(this)
+        f.server.playlists = { listOf(playlist("1"), playlist("2")) }
+        f.store.load().await()
+        val home = home(f)
+        runCurrent()
+
+        val answer = CompletableDeferred<Boolean>()
+        backgroundScope.launch { f.removals.remove(playlist("1")) { answer.await() } }
+        runCurrent()
+        assertEquals(listOf("server_1:2"), home.playlistCards)
+
+        answer.complete(false)
+        runCurrent()
+        assertEquals(listOf("server_1:1", "server_1:2"), home.playlistCards)
+    }
+
+    @Test
+    fun playlistsWaitForTheProfileBinder() = runTest {
+        val f = Fixture(this)
+        f.server.playlists = { listOf(playlist("1")) }
+        f.binding = true
+        f.store.playlists!!.load()
+        runCurrent()
+        assertEquals(0, f.server.backend.calls.count { it == "fetchPlaylistsPage" })
+
+        f.binding = false
+        f.store.load().await()
+        val home = home(f)
+        runCurrent()
+        assertEquals(listOf("server_1:1"), home.playlistCards)
+    }
+
     /**
      * Home over [f]'s Discover with [row]'s library chips, a shortcut's tap to [selectLibrary], the cards under
      * [watchState]'s overlay, on [scope]; its menu marks through [clients] and tells [f]'s watch-state events.
@@ -1571,6 +1682,7 @@ class HomeStoreTest {
         scope: CoroutineScope = f.scope,
     ): HomeStore {
         val navigator = PlezyNavigator(Route.Home)
+        f.navigator = navigator
         val menu = MediaMenu(
             navigator = navigator,
             client = clients::client,
@@ -1583,7 +1695,7 @@ class HomeStoreTest {
             watchStateChanges = emptyFlow(),
             watchActions = watchActions(f.watchStates, clients),
             deletions = DeletionNotifier(),
-            libraryRefresh = LibraryRefreshNotifier(),
+            libraryRefresh = f.libraryRefresh,
             removals = f.removals,
             addedToList = { _, _ -> },
             play = {},

@@ -240,8 +240,11 @@ open class FakeMediaBackend(
     override suspend fun fetchAlbumTracks(albumId: String): List<MediaItem> = throw NotScripted("fetchAlbumTracks")
     override suspend fun fetchInstantMix(itemId: String, limit: Int): List<MediaItem> = throw NotScripted("fetchInstantMix")
     override suspend fun fetchLyrics(track: MediaItem): Lyrics? = throw NotScripted("fetchLyrics")
-    override suspend fun fetchPlaylistsPage(playlistType: String, smart: Boolean?, start: Int?, size: Int?): LibraryPage<MediaPlaylist> =
-        throw NotScripted("fetchPlaylistsPage")
+    var playlistsPage: suspend (playlistType: String, start: Int, size: Int?) -> LibraryPage<MediaPlaylist> = { _, _, _ -> throw NotScripted("fetchPlaylistsPage") }
+    override suspend fun fetchPlaylistsPage(playlistType: String, smart: Boolean?, start: Int?, size: Int?): LibraryPage<MediaPlaylist> {
+        calls += "fetchPlaylistsPage"
+        return playlistsPage(playlistType, start ?: 0, size)
+    }
     override suspend fun fetchPlaylistMetadata(id: String): MediaPlaylist? = throw NotScripted("fetchPlaylistMetadata")
     override suspend fun fetchPlaylistPage(id: String, start: Int?, size: Int?): LibraryPage<MediaItem> = throw NotScripted("fetchPlaylistPage")
     override suspend fun createPlaylist(title: String, items: List<MediaItem>): MediaPlaylist? = throw NotScripted("createPlaylist")

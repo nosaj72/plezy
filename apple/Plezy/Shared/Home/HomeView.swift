@@ -1,8 +1,9 @@
 import SwiftUI
 import PlezyKit
 
-/// Home: Continue Watching first, then Home's shortcuts (`HomeShortcuts`), then the hubs, each a
-/// shelf (`HubShelf`). Nothing sits above the first shelf: no header and no bar buttons on any device; Refresh is also
+/// Home: Continue Watching first, then Home's shortcuts (`HomeShortcuts`), then the video playlists and the hubs, each
+/// a shelf (`HubShelf`). A playlist's card opens its page, with Play and Shuffle (`PlaylistDetailView`).
+/// Nothing sits above the first shelf: no header and no bar buttons on any device; Refresh is also
 /// ⌘R and pull to refresh. While Home loads, a loading shelf in Continue Watching's place (titled, in its cards' shape,
 /// as tall as its row) and loading shelves in the hubs', in the shapes of the rows to come once the chip row's libraries
 /// tell them (`HomeUiState.loadingHubs`); the error with Retry or the empty state in the hubs' place. Above the hubs,
@@ -105,7 +106,7 @@ struct HomeView: View {
         ScrollView(.vertical) {
             LazyVStack(alignment: .leading, spacing: dimens.sectionSpacing) {
                 if let continueWatching = state.continueWatching {
-                    shelf(continueWatching, store: store)
+                    shelf(continueWatching, state: state, store: store)
                 } else if state.load == .loading {
                     // Continue Watching's place, as tall as its row: the chips and the shelves under it stay put as it
                     // comes.
@@ -123,7 +124,7 @@ struct HomeView: View {
                     if let failedServers = state.failedServers {
                         FailedServersNotice(text: failedServers, retrying: state.retrying, onRetry: store.retry)
                     }
-                    ForEach(state.hubs, id: \.id) { hub in shelf(hub, store: store) }
+                    ForEach(state.hubs, id: \.id) { hub in shelf(hub, state: state, store: store) }
                     if state.hubsLoading { LoadingShelves(shapes: state.loadingHubs) }
                 default:
                     BrowsePlaceholder(load: state.load, error: state.error, onRetry: store.retry, emptyMessage: T.shared.discover.noContentAvailable)
@@ -147,12 +148,12 @@ struct HomeView: View {
         #endif
     }
 
-    private func shelf(_ hub: HubUi, store: HomeStore) -> some View {
+    private func shelf(_ hub: HubUi, state: HomeUiState, store: HomeStore) -> some View {
         HubShelf(
             hub: hub, focus: $focus,
             onOpen: { card in store.open(hubId: hub.id, cardId: card.id) },
             onMenu: { card in store.menu(hubId: hub.id, cardId: card.id) },
-            onViewAll: { store.openHub(hubId: hub.id) }
+            onViewAll: state.hasViewAll(hubId: hub.id) ? { store.openHub(hubId: hub.id) } : nil
         )
     }
 

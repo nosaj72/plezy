@@ -127,6 +127,8 @@ data class DiscoverPacing(
  * @param watchState the watch-state overlay, told which rows a committed pass re-observed.
  * @param awaitPlaybackReports waits for the last reports of the playbacks that ended: Continue Watching is fetched
  *   after them, so the player closing shows what the server took of its playback (a scrobbled episode's successor).
+ * @param playlists Home's playlists, loaded with every pass here and as Home shows, and closed with this store; null
+ *   where Home shows none.
  */
 class DiscoverStore(
     private val servers: OnlineServers,
@@ -148,6 +150,7 @@ class DiscoverStore(
     /** The removals the user makes ([RemovalNotifier]). */
     removals: Flow<RemovalEvent> = emptyFlow(),
     private val awaitPlaybackReports: suspend () -> Unit = {},
+    val playlists: HomePlaylists? = null,
 ) {
     private val scope = parentScope.childScope()
     private val mutableState = MutableStateFlow(DiscoverState())
@@ -285,6 +288,7 @@ class DiscoverStore(
      */
     fun onShown() {
         reorder = true
+        playlists?.load()
         if (!refreshIfStale()) refreshContinueWatching()
     }
 
@@ -364,6 +368,7 @@ class DiscoverStore(
         closed = true
         coordinator.dispose()
         pacer.dispose()
+        playlists?.close()
         scope.cancel()
     }
 
@@ -433,6 +438,7 @@ class DiscoverStore(
 
         try {
             if (closed || isProfileBinding()) return
+            playlists?.load()
             contentRevision++
             onDeckLoad = DiscoverLoad.LOADING
             hubsLoad = DiscoverLoad.LOADING
@@ -575,6 +581,7 @@ class DiscoverStore(
         val hubIds = ids - loadedHubServerIds
         if (onDeckIds.isEmpty() && hubIds.isEmpty()) return
         Log.d(TAG) { "Merging content of newly online servers $ids" }
+        playlists?.load()
         try {
             hiddenLibraries.ensureInitialized()
             if (closed) return
