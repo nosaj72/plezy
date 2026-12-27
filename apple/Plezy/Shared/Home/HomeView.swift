@@ -93,7 +93,11 @@ struct HomeView: View {
                     await FocusRestore.restore($focus, to: followed, hold: 1, replacing: true)
                 }
                 #if os(tvOS)
-                .firstFocus(firstFocus, to: firstCard(state.rows), isTop: app.isTop(route), focus: $focus, hold: 1.5)
+                // Home is made anew as its tab shows again: back from a library it opened, its tile takes the first focus.
+                .firstFocus(
+                    firstFocus, to: app.homeReturn.map(HomeShortcuts.focusKey(library:)) ?? firstCard(state.rows),
+                    isTop: app.isTop(route), focus: $focus, hold: 1.5
+                )
                 #endif
                 .task { await model.state.observe() }
                 // Home leaving closes the Server Tasks panel. Here, not on its chip: the shelves' lazy stack can make the
@@ -116,7 +120,12 @@ struct HomeView: View {
                 }
                 HomeShortcuts(
                     app: app, focus: $focus, libraries: state.libraries, shown: state.shortcutsShown, onRefresh: store.refresh,
-                    onOpenLibrary: store.openLibrary(globalKey:)
+                    onOpenLibrary: { key in
+                        #if os(tvOS)
+                        app.libraryFromHome = key
+                        #endif
+                        store.openLibrary(globalKey: key)
+                    }
                 )
                 switch state.load {
                 case .loading:

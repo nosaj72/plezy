@@ -610,6 +610,10 @@ struct AppShell: View {
         #if os(tvOS)
         .tabViewStyle(.sidebarAdaptable)
         .environment(\.sidebarLibraryPicks, libraryPicks)
+        .onChange(of: shell.selected) { _, selected in
+            if selected != .libraries { app.libraryFromHome = nil }
+            if selected != .home { app.homeReturn = nil }
+        }
         .environment(\.shellSafeTop, shellSafeTop)
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { shellSafeTop = $0 }
         #endif
@@ -702,6 +706,11 @@ struct AppShell: View {
             #if os(tvOS)
             tabScreen(.libraries, shell: shell, screens: screens, host: host, tab: .library(row.library.globalKey))
                 .tabBarIdentifiers(sidebarIds(shell))
+                // Back on a library opened from Home. Without an action the press stays the system's: the sidebar.
+                .onExitCommand(perform: app.libraryFromHome != nil && shell.selected == .libraries ? {
+                    app.homeReturn = app.libraryFromHome
+                    app.session.shell.select(destination: .home)
+                } : nil)
             #else
             tabScreen(.libraries, shell: shell, screens: screens, host: host, tab: .library(row.library.globalKey))
             #endif
@@ -804,6 +813,7 @@ struct AppShell: View {
                 #if os(tvOS)
                 nowPlayingTab = tab == .nowPlaying
                 castingTab = tab == .casting
+                app.libraryFromHome = nil
                 #endif
                 // A pick the shell doesn't follow (Now Playing, Casting, the profile's menu) drops the last one's hold.
                 pickedTab = tab != .nowPlaying && tab != .casting && tab != .profile ? tab : nil

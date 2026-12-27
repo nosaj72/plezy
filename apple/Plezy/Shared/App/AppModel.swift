@@ -50,6 +50,12 @@ final class AppModel {
     /// A one-off message for the screen on top, from a sheet that closed itself (Seerr's "Request submitted", an error
     /// when the permission went); the stack shows it (`RouteStack`) and clears it.
     var notice: MenuMessage?
+    #if os(tvOS)
+    /// The library Home opened, while Libraries shows it: Back on its page shows Home again, not the sidebar (`AppShell`).
+    var libraryFromHome: String?
+    /// The library Back returned to Home from, whose tile takes focus there (`HomeView`), until another tab shows.
+    var homeReturn: String?
+    #endif
     /// Casting: this device as a sender (the picker, the bar, the controls) and as a receiver (the pairing question).
     let cast: CastModel
     /// Opens a route on the navigator: the shell's `openRoute`. Made once, so every card reading it isn't made anew
