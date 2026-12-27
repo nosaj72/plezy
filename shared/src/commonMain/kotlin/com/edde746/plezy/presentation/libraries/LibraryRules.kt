@@ -279,3 +279,10 @@ fun initialBrowseFetchSize(backend: BackendKind, visibleRows: Int, columns: Int)
     val cells = (visibleRows + 1) * columns
     return if (backend == BackendKind.PLEX) (cells * 3).coerceIn(100, 500) else (cells * 2).coerceIn(36, 72)
 }
+
+/**
+ * Whether Browse shows [library] as wide 16:9 cards: a YouTube library, told by its name as nothing else sets it apart
+ * from a movie or show library, whose videos and channels have wide artwork rather than posters.
+ */
+fun showsWideCards(library: MediaLibrary): Boolean =
+    !library.kind.isMusic && library.title.contains("youtube", ignoreCase = true)

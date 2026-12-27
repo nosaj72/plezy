@@ -649,6 +649,26 @@ class LibrariesScreenStoreTest {
         settle()
         assertEquals(CardShape.SQUARE, plex.state.value.shape)
     }
+
+    @Test
+    fun aYouTubeLibraryShowsWideCardsOfWideArtworkWhateverThePosterMode() = runTest {
+        val youtube = lib("yt", MediaKind.SHOW, title = "Youtube")
+        val h = Harness(this, listOf(youtube)).start()
+        h.backend.pageItems = listOf(
+            mediaItem("channel", MediaKind.SHOW).copy(thumbPath = "/poster", artPath = "/art"),
+            mediaItem("bare", MediaKind.SHOW).copy(thumbPath = "/poster"),
+            mediaItem("video", MediaKind.MOVIE).copy(subtype = "clip", thumbPath = "/still", artPath = "/art"),
+        )
+        suspend fun browse(library: MediaLibrary) =
+            LibraryBrowseStore(h.context(library), backgroundScope, h.prefs, canGroupByFolders = false).also { it.reload(); settle() }.state.value
+        val wide = browse(youtube)
+        assertEquals(CardShape.WIDE, wide.shape)
+        assertEquals(listOf("/art", "/poster", "/still"), (0..2).map { wide.card(it)?.artwork?.path })
+        assertTrue((0..2).all { wide.card(it)?.shape == CardShape.WIDE })
+        val tall = browse(lib("tv", MediaKind.SHOW, title = "TV Shows"))
+        assertEquals(CardShape.POSTER, tall.shape)
+        assertEquals("/poster", tall.card(0)?.artwork?.path)
+    }
 }
 
 class LibraryTabStoreTest {

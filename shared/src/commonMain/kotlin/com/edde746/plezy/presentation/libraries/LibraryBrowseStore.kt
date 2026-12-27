@@ -242,6 +242,7 @@ class LibraryBrowseStore(
         val fresh = BrowseUiState(
             grouping = defaultBrowseGrouping(library, canGroupByFolders),
             groupings = browseGroupingOptions(library, canGroupByFolders),
+            shape = if (showsWideCards(library)) CardShape.WIDE else CardShape.POSTER,
         )
         // Options shown before stay until this load's come: the chips neither leave nor come back.
         mutableState.value = if (!shown.optionsLoaded) {
@@ -669,7 +670,10 @@ class LibraryBrowseStore(
 
     private fun publish() {
         val state = mutableState.value
-        val options = context.cardOptions()
+        // Wide cards take wide artwork: a show's or movie's background, an episode's own still.
+        val options = context.cardOptions().let {
+            if (showsWideCards(library)) it.copy(episodePosterMode = EpisodePosterMode.EPISODE_THUMBNAIL, mixedHub = true) else it
+        }
         val shape = gridShape(state.grouping, options.episodePosterMode)
         val client = context.client()
         val cards = madeCards.cards(pages.items, Triple(client, options, shape)) { _, it -> it.toCardUi(client, options).copy(shape = shape) }
@@ -701,7 +705,7 @@ class LibraryBrowseStore(
     private fun gridShape(grouping: BrowseGrouping, mode: EpisodePosterMode): CardShape = when {
         grouping == BrowseGrouping.EPISODES && mode == EpisodePosterMode.EPISODE_THUMBNAIL -> CardShape.WIDE
         grouping.isMusic -> CardShape.SQUARE
-        library.kind == MediaKind.CLIP -> CardShape.WIDE
+        library.kind == MediaKind.CLIP || showsWideCards(library) -> CardShape.WIDE
         else -> CardShape.POSTER
     }
 
