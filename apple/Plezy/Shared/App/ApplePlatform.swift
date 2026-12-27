@@ -343,6 +343,13 @@ final class AppleAppPlatform: @preconcurrency AppPlatform {
     var homeScreen: (any HomeScreen)? { nil }
     #endif
 
+    /// What the person's Apple TVs share (`AppPlatform.sharedValues`): iCloud's key-value store on Apple TV.
+    #if os(tvOS)
+    let sharedValues: (any SharedValues)? = CloudValues()
+    #else
+    var sharedValues: (any SharedValues)? { nil }
+    #endif
+
     /// The music session's Now Playing (`AppPlatform.musicControls`), one for the process beside each video playback's
     /// own: music shows as audio with next and previous, never the skip buttons. On Apple TV the
     /// shell hands it the remote's Play/Pause that no screen takes (`AppShell`).

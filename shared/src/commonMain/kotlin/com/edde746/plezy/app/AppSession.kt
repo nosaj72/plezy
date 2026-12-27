@@ -119,6 +119,7 @@ import com.edde746.plezy.presentation.home.HomePlaylists
 import com.edde746.plezy.presentation.home.HomeStore
 import com.edde746.plezy.presentation.home.HubDetailStore
 import com.edde746.plezy.presentation.home.KnownLibraryRow
+import com.edde746.plezy.presentation.home.PinSync
 import com.edde746.plezy.presentation.home.PinnedPlaylists
 import com.edde746.plezy.presentation.home.librariesAnswer
 import com.edde746.plezy.presentation.home.remembered
@@ -479,6 +480,16 @@ class AppSession(
         stored = { id -> graph.data.profileSettings.observe(profileUserScope(id), ProfileSettings.pinnedPlaylists) },
         save = { id, keys -> graph.data.profileSettings.set(profileUserScope(id), ProfileSettings.pinnedPlaylists, keys) },
         scope = scope,
+        sync = platform.sharedValues?.let { values ->
+            PinSync(
+                values,
+                // At most 64 bytes, iCloud's limit: a scope is a Plex Home user's uuid or `local-` and a uuid.
+                key = { id -> "pins.${profileUserScope(id)}" },
+                agreed = { id -> graph.data.profileSettings.value(profileUserScope(id), ProfileSettings.pinnedPlaylistsAgreement) },
+                agree = { id, agreement -> graph.data.profileSettings.set(profileUserScope(id), ProfileSettings.pinnedPlaylistsAgreement, agreement) },
+                now = { graph.clock.now().toEpochMilliseconds() },
+            )
+        },
     )
 
     /**
@@ -1350,6 +1361,7 @@ class AppSession(
                 edited = metadata.edited,
                 deletions = servers.deletions.events,
                 pins = pinnedPlaylists,
+                homePlaylists = { discover.value.playlists?.state?.value?.get(route.serverId).orEmpty() },
             )
         }, PlaylistDetailStore::close)
     }

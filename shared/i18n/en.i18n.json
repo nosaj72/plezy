@@ -1766,6 +1766,7 @@
     "smartPlaylist": "Smart Playlist",
     "pin": "Pin to Home",
     "unpin": "Unpin from Home",
+    "arrangePins": "Reorder Pins",
     "itemCount": {
       "one": "${n} item",
       "other": "${n} items"

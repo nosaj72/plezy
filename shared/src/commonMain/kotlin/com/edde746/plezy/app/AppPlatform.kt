@@ -14,6 +14,7 @@ import com.edde746.plezy.presentation.player.MediaControlsHost
 import com.edde746.plezy.presentation.player.PlayerConfig
 import com.edde746.plezy.presentation.player.PlayerStore
 import com.edde746.plezy.presentation.settings.DeviceFeatures
+import com.edde746.plezy.settings.SharedValues
 import com.edde746.plezy.supporter.SupporterPlatform
 import com.edde746.plezy.updates.Installation
 import dev.edde746.mpv.engine.AudioPlayer
@@ -177,6 +178,12 @@ interface AppPlatform {
      * TV's Watch Next row, the Apple TV's Top Shelf. Null where the device has none (phones, desktops, Fire TV).
      */
     val homeScreen: HomeScreen? get() = null
+
+    /**
+     * What the person's devices share ([SharedValues]): iCloud's key-value store on Apple TV, for the playlists pinned to
+     * Home. Null elsewhere: those stay on the device.
+     */
+    val sharedValues: SharedValues? get() = null
 
     /**
      * The OS media controls the music session shows in (notification, lock screen, media keys, Now Playing), the same
