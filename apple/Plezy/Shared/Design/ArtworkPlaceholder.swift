@@ -3,17 +3,28 @@ import PlezyKit
 
 /// What stands in for missing artwork, filling its frame: the raised surface with the kind's symbol in the middle, a
 /// third of the frame's shorter side; a circle for a person or an artist, the frame's own shape otherwise. No kind's
-/// symbol is a control's (an episode's is a TV, not a play symbol), so a placeholder never reads as a button.
+/// symbol is a control's (an episode's is a TV, not a play symbol), so a placeholder never reads as a button. `title`, where
+/// given, is under the symbol: the item's, on a card with no text of its own (`cardCaptions`).
 struct ArtworkPlaceholder: View {
     let kind: PlaceholderKind
+    var title: String?
 
     var body: some View {
         GeometryReader { proxy in
             let side = min(proxy.size.width, proxy.size.height) / 3
-            Image(systemName: kind.systemImage)
-                .resizable()
-                .scaledToFit()
-                .frame(width: side, height: side)
+            VStack(spacing: side / 5) {
+                Image(systemName: kind.systemImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: side, height: side)
+                if let title {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(4)
+                        .padding(.horizontal, side / 6)
+                }
+            }
                 .foregroundStyle(Palette.onSurfaceVariant)
                 .frame(width: proxy.size.width, height: proxy.size.height)
         }

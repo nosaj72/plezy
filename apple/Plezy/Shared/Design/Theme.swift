@@ -302,6 +302,14 @@ enum Radius {
     static let small: CGFloat = 10
     static let medium: CGFloat = 14
     static let large: CGFloat = 20
+    /// A card's artwork: on Apple TV the corners the system's card style gives it, rounder from tvOS 26 (the Apple TV
+    /// app's posters' too), else the medium radius.
+    static var card: CGFloat {
+        #if os(tvOS)
+        if #available(tvOS 26, *) { return 20 }
+        #endif
+        return medium
+    }
 }
 
 extension Color {

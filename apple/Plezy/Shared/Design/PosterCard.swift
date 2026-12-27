@@ -32,6 +32,7 @@ struct PosterCard: View {
     /// Between the artwork and the caption: a grid's (`GridCells.titleGap`), else a row's (`captionGap`).
     @Environment(\.cardTitleGap) private var titleGap
     @Environment(\.cardTitleLines) private var titleLines
+    @Environment(\.cardCaptions) private var captions
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.openRoute) private var openRoute
     #if os(tvOS)
@@ -48,7 +49,7 @@ struct PosterCard: View {
         let height = artworkWidth / CGFloat(shape.aspect)
         VStack(alignment: .leading, spacing: Self.titleGap(titleGap, artworkHeight: height)) {
             button(width: artworkWidth, height: height)
-            captionLabel
+            if captions { captionLabel }
         }
         .frame(width: widensToWords ? max(artworkWidth, ceil(wordWidth)) : artworkWidth, alignment: .leading)
     }
@@ -185,6 +186,8 @@ extension EnvironmentValues {
     @Entry var cardTitleGap: CGFloat = PosterCard.captionGap
     /// The lines a card's title takes (`PosterCard`): a grid sets its own (`GridCells.titleLines`), else one.
     @Entry var cardTitleLines = 1
+    /// A card has its title and caption under its artwork (`PosterCard`): a grid sets its own (`GridCells.captions`).
+    @Entry var cardCaptions = true
 }
 
 /// A card's key in its screen's `@FocusState`: the state is `key` while the card's button has focus, and setting it to
@@ -329,12 +332,14 @@ struct CardArtwork: View {
     let card: MediaCardUi
     let size: CGSize
 
+    @Environment(\.cardCaptions) private var captions
+
     var body: some View {
         ZStack {
             Palette.surfaceContainerHighest
             let primary = card.primaryArtwork
             RemoteImage(artwork: primary, fallback: card.retryArtwork, blurred: card.blurred, size: size) { failed in
-                if failed { ArtworkPlaceholder(kind: card.placeholder) }
+                if failed { ArtworkPlaceholder(kind: card.placeholder, title: captions ? nil : card.title) }
             } onResult: { outcome in
                 if outcome == .failed, let primary, primary.isEqual(card.artwork), card.fallbackArtwork != nil {
                     FailedArtwork.shared.remember(artwork: primary)
@@ -574,6 +579,7 @@ struct BlankCard: View {
     @Environment(\.dimens) private var dimens
     @Environment(\.cardTitleGap) private var titleGap
     @Environment(\.cardTitleLines) private var titleLines
+    @Environment(\.cardCaptions) private var captions
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
@@ -581,12 +587,14 @@ struct BlankCard: View {
         let height = width / CGFloat(shape.aspect)
         let lines = dynamicTypeSize.isAccessibilitySize ? 2 : 1
         VStack(alignment: .leading, spacing: PosterCard.titleGap(titleGap, artworkHeight: height)) {
-            RoundedRectangle(cornerRadius: Radius.medium, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
                 .fill(Palette.surfaceContainer)
                 .frame(width: width, height: height)
-            VStack(alignment: .leading, spacing: 2) {
-                line(PosterCard.titleFont, lines: max(lines, titleLines), bar: width * 0.7, height: 12)
-                line(.caption, lines: lines, bar: width * 0.4, height: 10)
+            if captions {
+                VStack(alignment: .leading, spacing: 2) {
+                    line(PosterCard.titleFont, lines: max(lines, titleLines), bar: width * 0.7, height: 12)
+                    line(.caption, lines: lines, bar: width * 0.4, height: 10)
+                }
             }
         }
         .frame(width: width, alignment: .leading)

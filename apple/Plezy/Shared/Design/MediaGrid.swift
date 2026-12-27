@@ -2,14 +2,14 @@ import SwiftUI
 import PlezyKit
 
 /// The app's grid of cards (a library's, a View all's, a collection's, a person's, an artist's, the downloads'): lazy
-/// rows of `cells`' fixed columns (`Dimens.grid`), the rows half as far apart again as the columns, the cards'
+/// rows of `cells`' fixed columns (`Dimens.grid`), the rows `cells.rowSpacing` apart, the cards'
 /// captions `cells.titleGap` under their artwork (`gridCards`).
 struct CardGrid<Content: View>: View {
     let cells: GridCells
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        LazyVGrid(columns: cells.items, alignment: .leading, spacing: cells.spacing * 1.5, content: content)
+        LazyVGrid(columns: cells.items, alignment: .leading, spacing: cells.rowSpacing, content: content)
             .gridCards(cells)
     }
 }

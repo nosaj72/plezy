@@ -314,7 +314,7 @@ struct LibraryPagedGrid: View {
         let moveFocus: ((String) -> Void)? = nil
         #endif
         return GeometryReader { proxy in
-            let layout = dimens.grid(width: proxy.size.width + trailingRoom - sides.horizontal, shape: shape, appearance: appearance)
+            let layout = dimens.libraryGrid(width: proxy.size.width + trailingRoom - sides.horizontal, shape: shape, appearance: appearance)
             let rows = max(1, Int(proxy.size.height / max(layout.cell / CGFloat(shape.aspect) + layout.spacing, 1)))
             let outside = proxy.safeAreaInsets
             ZStack(alignment: .topLeading) {
@@ -368,7 +368,7 @@ struct LibraryPagedGrid: View {
     private func lazyGrid(list: Bool) -> some View {
         let appearance = app.appearance.state
         return GeometryReader { proxy in
-            let layout = dimens.grid(width: proxy.size.width + trailingRoom - sides.horizontal, shape: shape, appearance: appearance)
+            let layout = dimens.libraryGrid(width: proxy.size.width + trailingRoom - sides.horizontal, shape: shape, appearance: appearance)
             ScrollViewReader { scroller in
                 ScrollView(.vertical) {
                     Group {
@@ -909,7 +909,8 @@ private struct IndexLetter: View {
         Text(text)
             #if os(tvOS)
             .font(.caption.weight(.semibold))
-            .foregroundStyle(onSurface ? Palette.onFocusedSurface : Palette.primary)
+            // Grey at rest, as the Apple TV app's text beside its posters.
+            .foregroundStyle(onSurface ? Palette.onFocusedSurface : applied ? Palette.primary : Palette.onSurfaceVariant)
             #else
             .font(.caption2.weight(.semibold))
             .foregroundStyle(applied ? Palette.onPrimary : Palette.primary)

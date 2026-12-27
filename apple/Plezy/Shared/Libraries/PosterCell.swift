@@ -14,7 +14,7 @@ import UIKit
 /// `FailedArtwork`; the image last made for it shown until the new one comes, `LastMade`); its marks and, without
 /// artwork, the item's placeholder over it, hosted (`CardMarks`, `ArtworkPlaceholder`) on the cards that have them.
 /// Under it the title and the caption, one line each (two at the accessibility text sizes; the title on the grid's lines
-/// where it gives more), their room kept.
+/// where it gives more), their room kept; nothing where the grid's cards have no text (`GridCells.captions`).
 ///
 /// iPhone and iPad: the artwork is the card's button: a tap or a click on it opens it (`onOpen`; the collection's own
 /// touches, so a long press opens the card's menu and a drag scrolls, `CardCollection`), as does a keyboard's Return or a
@@ -36,6 +36,8 @@ final class PosterCell: UICollectionViewCell {
         let aspect: CGFloat
         let titleGap: CGFloat
         let titleLines: Int
+        /// The title and the caption show under the artwork (`GridCells.captions`).
+        let captions: Bool
         /// The height the title keeps however short it is: its lines' as the hosted card's text reserves them (`room`).
         let titleRoom: CGFloat
         let accessibilitySize: Bool
@@ -58,6 +60,7 @@ final class PosterCell: UICollectionViewCell {
             aspect = CGFloat(shape.aspect)
             titleGap = PosterCard.titleGap(cells.titleGap, artworkHeight: width / aspect)
             titleLines = cells.titleLines
+            captions = cells.captions
             accessibilitySize = values.dynamicTypeSize.isAccessibilitySize
             // As SwiftUI's `.subheadline.weight(.semibold)` and `.caption` at the environment's text size.
             let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(values.dynamicTypeSize))
@@ -113,7 +116,7 @@ final class PosterCell: UICollectionViewCell {
 
         /// What tells two looks apart (the theme's colours, the text size and lines, the display).
         var key: [AnyHashable] {
-            [titleFont, captionFont, titleColor, captionColor, surface, ring, displayScale, titleLines, accessibilitySize]
+            [titleFont, captionFont, titleColor, captionColor, surface, ring, displayScale, titleLines, accessibilitySize, captions]
         }
     }
 
@@ -210,6 +213,8 @@ final class PosterCell: UICollectionViewCell {
             caption.font = style.captionFont
             title.textColor = style.titleColor
             caption.textColor = style.captionColor
+            title.isHidden = !style.captions
+            caption.isHidden = !style.captions
         }
         if appliedCircular != circular || resized {
             appliedCircular = circular
@@ -289,7 +294,7 @@ final class PosterCell: UICollectionViewCell {
 
     /// The card's title as the card has focus or not: scrolling where it is cut short on its one line.
     private func showFocus() {
-        guard let card, let style else { return }
+        guard let card, let style, style.captions else { return }
         let scrolls = isFocused && title.numberOfLines == 1 && title.intrinsicContentSize.width > style.width
         title.isHidden = scrolls
         guard scrolls else {
@@ -377,7 +382,7 @@ final class PosterCell: UICollectionViewCell {
         let failed = failed
         let configuration = UIHostingConfiguration {
             ZStack {
-                if failed { ArtworkPlaceholder(kind: card.placeholder) }
+                if failed { ArtworkPlaceholder(kind: card.placeholder, title: style.captions ? nil : card.title) }
                 CardMarks(card: card)
             }
             .frame(width: size.width, height: size.height)

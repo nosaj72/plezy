@@ -141,6 +141,30 @@ struct Dimens: Sendable {
         return GridCells(columns: columns, cell: cell, spacing: gutter, titleGap: titleGap, titleLines: titleLines)
     }
 
+    #if os(tvOS)
+    /// A library's grid on Apple TV. Its posters stand as the Apple TV app's do: no text under them (`GridCells.captions`),
+    /// 260 points wide and 40 apart at the default density and spacing, so six fill the screen; the two settings scale
+    /// them as they do `grid`'s. Square and wide cards, whose artwork doesn't name them (an album, an episode), keep
+    /// `grid`'s cells and their text.
+    func libraryGrid(width: CGFloat, shape: CardShape_, appearance: Appearance) -> GridCells {
+        let cells = grid(width: width, shape: shape, appearance: appearance)
+        guard shape == .poster else { return cells }
+        let normal = GridLayout.shared.spacing(gridSpacing: .normal, shape: shape, fullBleed: false, tvScale: 1)
+        let own = GridLayout.shared.spacing(gridSpacing: appearance.gridSpacing, shape: shape, fullBleed: false, tvScale: 1)
+        let gutter = 40 + CGFloat(own - normal) * unit
+        let density = CGFloat(min(max(appearance.libraryDensity, 1), 5) - 1)
+        let available = max(width, 0)
+        let columns = max(Int((available / (260 * (2 + density / 2) / 3 + gutter)).rounded(.up)), 1)
+        let cell = max((available - CGFloat(columns - 1) * gutter) / CGFloat(columns), 0)
+        return GridCells(columns: columns, cell: cell, spacing: gutter, titleGap: cells.titleGap, titleLines: cells.titleLines, captions: false)
+    }
+    #else
+    /// A library's grid: any grid's (`grid`).
+    func libraryGrid(width: CGFloat, shape: CardShape_, appearance: Appearance) -> GridCells {
+        grid(width: width, shape: shape, appearance: appearance)
+    }
+    #endif
+
     /// The dimens of `formFactor`'s layout on a device whose own is `device`: Force TV mode on an iPhone, an iPad or
     /// the Mac (a TV layout on a device that isn't one) sizes its grids from the device's own (`devicePosters`).
     static func of(_ formFactor: FormFactor, device: FormFactor) -> Dimens {
@@ -197,13 +221,18 @@ private struct RowCards: Sendable {
 }
 
 /// A grid's fixed columns (`Dimens.grid`): `columns` cells `cell` wide, `spacing` apart, each card's caption
-/// `titleGap` under its artwork, its title on `titleLines` lines.
+/// `titleGap` under its artwork, its title on `titleLines` lines; without `captions` the cards are their artwork alone.
 struct GridCells: Equatable {
     let columns: Int
     let cell: CGFloat
     let spacing: CGFloat
     let titleGap: CGFloat
     let titleLines: Int
+    var captions = true
+
+    /// Between the rows: half as far again as the columns, which sets a card's text off from the row below it; as far as
+    /// the columns where there is none.
+    var rowSpacing: CGFloat { captions ? spacing * 1.5 : spacing }
 
     var items: [GridItem] {
         Array(repeating: GridItem(.fixed(cell), spacing: spacing, alignment: .top), count: columns)
@@ -211,10 +240,12 @@ struct GridCells: Equatable {
 }
 
 extension View {
-    /// The cards inside take `cells`' title gap (`cardTitleGap`) and title lines (`cardTitleLines`).
+    /// The cards inside take `cells`' title gap (`cardTitleGap`), title lines (`cardTitleLines`) and whether they have text
+    /// under them (`cardCaptions`).
     func gridCards(_ cells: GridCells) -> some View {
         environment(\.cardTitleGap, cells.titleGap)
             .environment(\.cardTitleLines, cells.titleLines)
+            .environment(\.cardCaptions, cells.captions)
     }
 }
 

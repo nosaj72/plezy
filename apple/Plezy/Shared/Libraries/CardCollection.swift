@@ -11,7 +11,7 @@ import UIKit
 /// that shows them. The cells are keyed by their items' ids (an unloaded slot by its index, a second copy of an item by its
 /// index): a refetch that moves an item moves its cell, and one that changes an item redraws its cell.
 ///
-/// Grid: `cells`' columns at the leading margin, the rows `cells.spacing` × 1.5 apart and `cardHeight` tall; list: the
+/// Grid: `cells`' columns at the leading margin, the rows `cells.rowSpacing` apart and `cardHeight` tall; list: the
 /// rows as tall as each needs. `margins` around the items, `safeArea` above and below them: the collection reaches up
 /// and down under the bars, as a scroll view does, its items starting below them. `header` and `footer`, where given,
 /// the page's own content above and below the items (a View all's title row, its next page's spinner), across the
@@ -410,7 +410,7 @@ final class CardCollectionModel: NSObject, UICollectionViewDelegate, UICollectio
             )
             group.interItemSpacing = .fixed(cells.spacing)
             section = NSCollectionLayoutSection(group: group)
-            section.interGroupSpacing = cells.spacing * 1.5
+            section.interGroupSpacing = cells.rowSpacing
         }
         // From the collection's own edges: its safe area is the content inset's.
         section.contentInsetsReference = .none
@@ -730,9 +730,8 @@ final class CardCollectionModel: NSObject, UICollectionViewDelegate, UICollectio
         guard let lockup = (view?.cellForItem(at: path) as? PosterCell)?.lockup else { return nil }
         let size = lockup.contentSize
         let artwork = lockup.bounds.insetBy(dx: (lockup.bounds.width - size.width) / 2, dy: (lockup.bounds.height - size.height) / 2)
-        let radius: CGFloat = if #available(tvOS 26, *) { 20 } else { Radius.medium }
         let parameters = UIPreviewParameters()
-        parameters.visiblePath = UIBezierPath(roundedRect: artwork, cornerRadius: radius)
+        parameters.visiblePath = UIBezierPath(roundedRect: artwork, cornerRadius: Radius.card)
         parameters.backgroundColor = .clear
         return UITargetedPreview(view: lockup, parameters: parameters)
     }
