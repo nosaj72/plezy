@@ -13,6 +13,7 @@ import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.buildGlobalKey
 import com.edde746.plezy.model.formatEpisodeLabel
 import com.edde746.plezy.presentation.browse.CardOptions
+import com.edde746.plezy.presentation.layout.CardShape
 import com.edde746.plezy.presentation.browse.MediaCardUi
 import com.edde746.plezy.presentation.browse.PagedCards
 import com.edde746.plezy.presentation.browse.RemovedItems
@@ -23,6 +24,7 @@ import com.edde746.plezy.presentation.detail.followEdits
 import com.edde746.plezy.presentation.detail.onDeletion
 import com.edde746.plezy.presentation.detail.onRemoval
 import com.edde746.plezy.presentation.home.PinnedPlaylists
+import com.edde746.plezy.presentation.home.pinnedFirst
 import com.edde746.plezy.presentation.metadata.EditedItem
 import com.edde746.plezy.servers.DeletionEvent
 import com.edde746.plezy.servers.RemovalEvent
@@ -58,6 +60,8 @@ data class PlaylistRow(val key: String, val card: MediaCardUi, val name: String,
  * ([editable]: reordered by drag or move mode, rows removed) once every page is in and no change is on its way.
  * [editing] is Edit mode (the rows' handles and ✕), [moving] the row move mode carries. [pinned]: whether the playlist
  * is pinned to Home, null where it can't be (an audio playlist, which Home doesn't show) or while it loads.
+ * [canArrangePins]: it is one of several its server's Home row has pinned, whose order can be changed; [pinOrder] is
+ * their order while that is being done, as cards by global key, null otherwise.
  */
 data class PlaylistDetailState(
     val title: String = "",
@@ -72,6 +76,8 @@ data class PlaylistDetailState(
     val editing: Boolean = false,
     val moving: Int? = null,
     val pinned: Boolean? = null,
+    val canArrangePins: Boolean = false,
+    val pinOrder: List<MediaCardUi>? = null,
 ) {
     /** Play and Shuffle show. */
     val canPlay: Boolean get() = rows.isNotEmpty()
@@ -113,6 +119,8 @@ class PlaylistDetailStore(
     deletions: Flow<DeletionEvent> = emptyFlow(),
     /** The profile's playlists pinned to Home; null where none are kept. */
     private val pins: PinnedPlaylists? = null,
+    /** The server's playlists as Home has them, which name the pinned ones. */
+    private val homePlaylists: () -> List<MediaPlaylist> = { emptyList() },
 ) {
     private val scope = parentScope.childScope()
     private val mutableState = MutableStateFlow(PlaylistDetailState())
@@ -154,7 +162,7 @@ class PlaylistDetailStore(
             pages.followEdits(edited, serverId, { client()?.fetchItem(it) }) { items.value = pages.items }
         }
         scope.launch {
-            pins?.state?.collect { mutableState.value = mutableState.value.copy(pinned = pinned()) }
+            pins?.state?.collect { mutableState.value = mutableState.value.copy(pinned = pinned(), canArrangePins = canArrangePins()) }
         }
         load()
     }
@@ -166,6 +174,34 @@ class PlaylistDetailStore(
     fun togglePin() {
         val now = pinned() ?: return
         pins?.set(pinKey, !now)
+    }
+
+    /** The server's pinned playlists in their order, those Home knows. */
+    private fun pinnedHere(): List<MediaPlaylist> {
+        val keys = pins?.state?.value.orEmpty()
+        return homePlaylists().filter { it.globalKey in keys }.pinnedFirst(keys)
+    }
+
+    private fun canArrangePins(): Boolean = pinned() == true && pinnedHere().size > 1
+
+    /** Opens the pinned playlists' order ([PlaylistDetailState.pinOrder]) to change it. */
+    fun arrangePins() {
+        val pinned = pinnedHere()
+        if (pinned.size < 2) return
+        mutableState.value = mutableState.value.copy(pinOrder = pinned.map { it.toCardUi(client(), CardShape.SQUARE).copy(id = it.globalKey) })
+    }
+
+    /** Moves the pinned playlist at [from] to [to], on Home too. */
+    fun movePin(from: Int, to: Int) {
+        val order = mutableState.value.pinOrder?.toMutableList() ?: return
+        if (from !in order.indices || to !in order.indices || from == to) return
+        order.add(to, order.removeAt(from))
+        mutableState.value = mutableState.value.copy(pinOrder = order)
+        pins?.arrange(order.map { it.id })
+    }
+
+    fun closePins() {
+        mutableState.value = mutableState.value.copy(pinOrder = null)
     }
 
     /** The playlist changed on the server: its rows are read again in place. */
@@ -204,7 +240,9 @@ class PlaylistDetailStore(
             // (its Play missing) while the watch state's pass on the rows is still on its way.
             publish(
                 fresh(pages.items).first(),
-                mutableState.value.copy(title = metadata.title, smart = metadata.smart, audio = metadata.playlistType == AUDIO, loading = false, pinned = pinned()),
+                mutableState.value.copy(title = metadata.title, smart = metadata.smart, audio = metadata.playlistType == AUDIO, loading = false, pinned = pinned(),
+                    canArrangePins = canArrangePins(),
+                ),
             )
             loadRest()
         }

@@ -498,7 +498,33 @@ class PlaylistDetailStoreTest {
         assertNull(audio.state.value.pinned, "Home shows no audio playlists")
     }
 
-    private fun TestScope.store(pins: PinnedPlaylists? = null) = PlaylistDetailStore(
+    @Test
+    fun severalPinnedPlaylistsAreArranged() = runTest {
+        server.entries = entries(1)
+        val stored = MutableStateFlow<List<String>?>(listOf("plex:pl-1"))
+        val pins = PinnedPlaylists(MutableStateFlow("profile"), { stored }, { _, keys -> stored.value = keys }, backgroundScope)
+        val home = listOf("pl-0", "pl-1", "pl-2").map { MediaPlaylist(it, BackendKind.PLEX, "Mix $it", "video", serverId = "plex") }
+        val store = store(pins) { home }
+        advanceUntilIdle()
+        runCurrent()
+        assertEquals(false, store.state.value.canArrangePins, "one pin has no order")
+
+        pins.set("plex:pl-2", true)
+        runCurrent()
+        assertEquals(true, store.state.value.canArrangePins)
+        store.arrangePins()
+        assertEquals(listOf("Mix pl-1", "Mix pl-2"), store.state.value.pinOrder?.map { it.title })
+
+        store.movePin(1, 0)
+        assertEquals(listOf("plex:pl-2", "plex:pl-1"), store.state.value.pinOrder?.map { it.id })
+        runCurrent()
+        assertEquals(listOf("plex:pl-2", "plex:pl-1"), stored.value)
+
+        store.closePins()
+        assertNull(store.state.value.pinOrder)
+    }
+
+    private fun TestScope.store(pins: PinnedPlaylists? = null, homePlaylists: () -> List<MediaPlaylist> = { emptyList() }) = PlaylistDetailStore(
         client = { server },
         serverId = ServerId("plex"),
         playlistId = "pl-1",
@@ -514,6 +540,7 @@ class PlaylistDetailStoreTest {
         edited = edits,
         deletions = deletions.events,
         pins = pins,
+        homePlaylists = homePlaylists,
     )
 
     private fun ids(store: PlaylistDetailStore) = store.state.value.rows.map { it.card.id.removePrefix("p:").let { key -> "e-$key" } }

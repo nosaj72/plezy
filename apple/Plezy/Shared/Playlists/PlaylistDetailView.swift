@@ -2,7 +2,7 @@ import SwiftUI
 import PlezyKit
 
 /// A playlist (`Route.PlaylistDetail`), titled in the navigation bar: "Smart Playlist" for a smart one, its action row
-/// (`ActionRow`: Play, the cast button (`CastButton`), Shuffle with its label, Pin to Home (a video playlist's), Delete; where the row has no room Shuffle
+/// (`ActionRow`: Play, the cast button (`CastButton`), Shuffle with its label, Pin to Home (a video playlist's), the pinned playlists' order (`PinOrderSheet`, once several are pinned), Delete; where the row has no room Shuffle
 /// and Pin round, then Shuffle, Pin and Delete behind ⋯, as the music pages' `MusicActions`), then its entries. A smart playlist is a
 /// read-only grid whose cards play the playlist from themselves. Another is a
 /// list of rows: the row plays from itself and its menu (a long press, a right click) is the item's.
@@ -12,7 +12,7 @@ import PlezyKit
 /// ✕; on Apple TV Edit and Done in the action row, a ✕ per row and a handle that starts move mode (Up and Down move the
 /// row, the handle again saves, Back puts it back). Back (Escape on the Mac) leaves move mode, then Edit mode. Focus
 /// starts on the first row's entry (on Apple TV on Play, as on Compose TV). Identifiers as the Compose screen's: `playlist`,
-/// `playlist.<play|cast|shuffle|pin|delete|more|edit|retry>`, `playlist.row.<i>[.handle|.remove]`. While the playlist
+/// `playlist.<play|cast|shuffle|pin|arrangePins|delete|more|edit|retry>`, `playlist.row.<i>[.handle|.remove]`. While the playlist
 /// loads, its spinner alone (`playlist.loading`).
 struct PlaylistDetailView: View {
     let app: AppModel
@@ -93,6 +93,14 @@ struct PlaylistDetailView: View {
             .castInTopBar(id: "playlist.cast")
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("playlist")
+            .appSheet(
+                isPresented: Binding(get: { state.pinOrder != nil }, set: { if !$0 { store.closePins() } }),
+                id: "playlist.pinsPanel", size: .panel
+            ) {
+                if let rows = model.state.state.pinOrder {
+                    PinOrderSheet(rows: rows, store: store)
+                }
+            }
             .task { await model.state.observe() }
         }
     }
@@ -208,7 +216,10 @@ struct PlaylistDetailView: View {
                         IconButton(systemImage: Self.pinSymbol(pinned), label: Self.pinTitle(pinned), id: "playlist.pin", action: store.togglePin)
                     }
                 }
-                // Play, Cast, Shuffle, Pin, Edit, Delete: the music playlist page's order.
+                if state.canArrangePins {
+                    IconButton(systemImage: "arrow.up.arrow.down", label: T.shared.playlists.arrangePins, id: "playlist.arrangePins", action: store.arrangePins)
+                }
+                // Play, Cast, Shuffle, Pin, its order, Edit, Delete: the music playlist page's order.
                 #if os(tvOS)
                 if state.editable || state.editing {
                     editToggle(state, store)
@@ -235,6 +246,9 @@ struct PlaylistDetailView: View {
         }
         if let pinned = state.pinned?.boolValue {
             entries.append(ItemMenuEntry(label: Self.pinTitle(pinned), systemImage: Self.pinSymbol(pinned), id: "playlist.pin", action: store.togglePin))
+        }
+        if state.canArrangePins {
+            entries.append(ItemMenuEntry(label: T.shared.playlists.arrangePins, systemImage: "arrow.up.arrow.down", id: "playlist.arrangePins", action: store.arrangePins))
         }
         if state.canDelete {
             entries.append(ItemMenuEntry(label: T.shared.playlists.delete, systemImage: "trash", id: "playlist.delete", destructive: true, action: store.delete))

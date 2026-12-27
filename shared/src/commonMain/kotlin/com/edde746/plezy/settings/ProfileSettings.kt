@@ -5,6 +5,7 @@ import com.edde746.plezy.data.Tx
 import com.edde746.plezy.data.db.Profile_setting
 import com.edde746.plezy.data.settings.decodeStored
 import com.edde746.plezy.data.settings.settingsJson
+import com.edde746.plezy.presentation.home.PinAgreement
 import com.edde746.plezy.profiles.profileUserScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -63,8 +64,11 @@ object ProfileSettings {
      */
     val homeLibraryRow = ProfileSetting<List<RememberedLibrary>?>("home_library_row", null, ListSerializer(RememberedLibrary.serializer()).nullable)
 
-    /** The playlists pinned to the start of Home's playlists rows, by global key, in the order they were pinned. */
+    /** The playlists pinned to the start of Home's playlists rows, by global key, in the order Home shows them. */
     val pinnedPlaylists = ProfileSetting<List<String>?>("pinned_playlists", null, ListSerializer(String.serializer()).nullable)
+
+    /** What this device last agreed on with the person's others about [pinnedPlaylists]. */
+    val pinnedPlaylistsAgreement = ProfileSetting<PinAgreement?>("pinned_playlists_agreement", null, PinAgreement.serializer().nullable)
 
     /** Watch-together rooms joined or created: `{code, relayScope, name?, lastUsed}`, at most 20. */
     val watchTogetherRecentRooms = ProfileSetting<JsonArray?>("watch_together_recent_rooms", null, JsonArray.serializer().nullable)

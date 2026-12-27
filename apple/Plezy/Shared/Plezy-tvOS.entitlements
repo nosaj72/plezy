@@ -4,10 +4,13 @@
 The tvOS app's entitlements (project.yml): the App Group group.com.edde746.plezy, shared with the Top Shelf extension
 (../../TopShelf/TopShelf.entitlements), where the app writes the shelf's payload (TopShelfPublisher). A profile carries
 the group only once team G88U5B5783 has registered it and enabled it on the App IDs com.edde746.plezy and
-com.edde746.plezy.TopShelfExtension; simulator builds need no profile.
+com.edde746.plezy.TopShelfExtension; simulator builds need no profile. iCloud's key-value store, which carries the pinned
+playlists between Apple TVs (CloudValues), needs iCloud enabled on the App ID the same way.
 -->
 <plist version="1.0">
 <dict>
+	<key>com.apple.developer.ubiquity-kvstore-identifier</key>
+	<string>$(TeamIdentifierPrefix)$(CFBundleIdentifier)</string>
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>group.com.nosaj72.plezy</string>
