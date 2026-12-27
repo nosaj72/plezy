@@ -204,7 +204,7 @@ struct DetailTvPage: View {
     /// certification, the runtime, then the scores on the one line) and three lines of the summary.
     private func info(scale: CGFloat, tvScale: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            DetailTitleArt(hero: hero, centered: false, maxWidth: 790 * scale, maxHeight: 220 * scale, fontSize: 56 * scale)
+            DetailTitleArt(hero: hero, centered: false, maxWidth: 395 * scale, maxHeight: 110 * scale, fontSize: 56 * scale)
             if let episodeTitle = hero.episodeTitle {
                 Text(episodeTitle)
                     .font(.title3.weight(.semibold))
