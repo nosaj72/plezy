@@ -42,6 +42,11 @@ struct HomeShortcuts: View {
         self.onOpenLibrary = onOpenLibrary
     }
 
+    #if os(tvOS)
+    /// A library's tile's key in Home's focus.
+    static func focusKey(library globalKey: String) -> String { "shortcut:library:\(globalKey)" }
+    #endif
+
     var body: some View {
         #if os(tvOS)
         LibraryTiles(focus: focus, libraries: libraries, shown: shown, onOpen: onOpenLibrary)
@@ -160,7 +165,7 @@ private struct LibraryTiles: View {
         }
     }
 
-    private static func key(_ library: LibraryShortcutUi) -> String { "shortcut:library:\(library.globalKey)" }
+    private static func key(_ library: LibraryShortcutUi) -> String { HomeShortcuts.focusKey(library: library.globalKey) }
 }
 
 /// A library's tile: its symbol before its name (over its server's beside a namesake) in white on its colour, half as
