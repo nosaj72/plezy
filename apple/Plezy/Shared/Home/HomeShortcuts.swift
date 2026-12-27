@@ -122,8 +122,9 @@ private struct WatchTogetherChip: View {
 }
 
 #if os(tvOS)
-/// Apple TV's row of libraries under Continue Watching: a tile each (`LibraryTile`), as wide and as far apart as the
-/// wide cards above, so four fill the row and more scroll sideways. A focus section that lands on its first tile, so
+/// Apple TV's row of libraries under Continue Watching: a tile each (`LibraryTile`), a little narrower than
+/// the wide cards above and as far apart: centred on the screen and still where they all fit, as four do, else scrolling
+/// sideways. A focus section that lands on its first tile, so
 /// Down from Continue Watching and Up from the shelf under it reach it. Until `shown` (`HomeUiState.shortcutsShown`) its
 /// place is kept with nothing in it shown, focused or read; no row at all once shown without a library. Identifiers
 /// `home.shortcuts` (the row) and `home.library.<i>`.
@@ -138,23 +139,15 @@ private struct LibraryTiles: View {
 
     var body: some View {
         if !shown || !libraries.isEmpty {
-            let width = dimens.cardWidth(.wide)
+            let width = (dimens.cardWidth(.wide) * 0.9).rounded()
             let size = CGSize(width: width, height: (width / LibraryTile.aspect).rounded())
-            SideScroll {
-                HStack(spacing: dimens.gutter) {
-                    ForEach(Array(zip(libraries, LibraryTileLook.looks(for: libraries)).enumerated()), id: \.element.0.globalKey) { index, tile in
-                        let (library, look) = tile
-                        LibraryTile(library: library, look: look, size: size) { onOpen(library.globalKey) }
-                            .focused(focus, equals: Self.key(library))
-                            .accessibilityIdentifier("home.library.\(index)")
-                    }
-                }
-                .frame(minHeight: size.height)
-                .padding(sides.insets)
-                // Room for the focused tile, which the row doesn't clip.
-                .padding(.vertical, dimens.focusRoom)
+            // A scroll slid the row under focus wherever its margins didn't fit: none where the tiles do.
+            ViewThatFits(in: .horizontal) {
+                tiles(size)
+                SideScroll { tiles(size) }
+                    .scrollClipDisabled()
             }
-            .scrollClipDisabled()
+            .frame(maxWidth: .infinity)
             .opacity(shown ? 1 : 0)
             .disabled(!shown)
             .accessibilityHidden(!shown)
@@ -163,6 +156,21 @@ private struct LibraryTiles: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home.shortcuts")
         }
+    }
+
+    private func tiles(_ size: CGSize) -> some View {
+        HStack(spacing: dimens.gutter) {
+            ForEach(Array(zip(libraries, LibraryTileLook.looks(for: libraries)).enumerated()), id: \.element.0.globalKey) { index, tile in
+                let (library, look) = tile
+                LibraryTile(library: library, look: look, size: size) { onOpen(library.globalKey) }
+                    .focused(focus, equals: Self.key(library))
+                    .accessibilityIdentifier("home.library.\(index)")
+            }
+        }
+        .frame(minHeight: size.height)
+        .padding(sides.insets)
+        // Room for the focused tile, which the row doesn't clip.
+        .padding(.vertical, dimens.focusRoom)
     }
 
     private static func key(_ library: LibraryShortcutUi) -> String { HomeShortcuts.focusKey(library: library.globalKey) }
