@@ -117,7 +117,7 @@ private struct WatchTogetherChip: View {
 }
 
 #if os(tvOS)
-/// Apple TV's row of libraries under Continue Watching: a tile each (`LibraryTile`), as large and as far apart as the
+/// Apple TV's row of libraries under Continue Watching: a tile each (`LibraryTile`), as wide and as far apart as the
 /// wide cards above, so four fill the row and more scroll sideways. A focus section that lands on its first tile, so
 /// Down from Continue Watching and Up from the shelf under it reach it. Until `shown` (`HomeUiState.shortcutsShown`) its
 /// place is kept with nothing in it shown, focused or read; no row at all once shown without a library. Identifiers
@@ -163,26 +163,25 @@ private struct LibraryTiles: View {
     private static func key(_ library: LibraryShortcutUi) -> String { "shortcut:library:\(library.globalKey)" }
 }
 
-/// A library as an app's icon on Apple TV's Home Screen: its symbol over its name (and its server's beside a namesake)
-/// in white on its colour, in an icon's 5:3. The system lifts, tilts and lights it under focus as it does an icon.
+/// A library's tile: its symbol before its name (over its server's beside a namesake) in white on its colour, half as
+/// tall as an app's icon on Apple TV's Home Screen of its width. The system lifts, tilts and lights it under focus as it does an icon.
 private struct LibraryTile: View {
     let library: LibraryShortcutUi
     let look: LibraryTileLook
     let size: CGSize
     let action: () -> Void
 
-    static let aspect: CGFloat = 5 / 3
+    static let aspect: CGFloat = 10 / 3
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 32, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
         Button(action: action) {
-            VStack(spacing: 14) {
+            HStack(spacing: 18) {
                 Image(systemName: look.symbol)
-                    .font(.system(size: 84, weight: .semibold))
-                    .frame(height: 100)
+                    .font(.system(size: 44, weight: .medium))
                     .accessibilityHidden(true)
-                VStack(spacing: 0) {
-                    Text(library.title).font(.headline.weight(.bold))
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(library.title).font(.headline.weight(.semibold))
                     if let server = library.serverName {
                         Text(server).font(.caption2.weight(.semibold)).opacity(0.8)
                     }
@@ -191,7 +190,6 @@ private struct LibraryTile: View {
                 .minimumScaleFactor(0.7)
             }
             .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.18), radius: 6, y: 3)
             .padding(.horizontal, 24)
             .frame(width: size.width, height: size.height)
             .background(LinearGradient(colors: [look.top, look.bottom], startPoint: .top, endPoint: .bottom))
@@ -200,12 +198,12 @@ private struct LibraryTile: View {
             .hoverEffect(.highlight)
         }
         .buttonStyle(.borderless)
-        .buttonBorderShape(.roundedRectangle(radius: 32))
+        .buttonBorderShape(.roundedRectangle(radius: 28))
         .accessibilityLabel(library.serverName.map { "\(library.title) · \($0)" } ?? library.title)
     }
 }
 
-/// A library tile's symbol and its colour, lighter at the top as the system's icons are.
+/// A library tile's symbol and its colour: muted, a little lighter at the top.
 private struct LibraryTileLook {
     let symbol: String
     let top: Color
@@ -221,13 +219,13 @@ private struct LibraryTileLook {
 
         var stops: (Color, Color) {
             switch self {
-            case .blue: (Self.rgb(0x3FB2FF), Self.rgb(0x0A5BE8))
-            case .orange: (Self.rgb(0xFFB02E), Self.rgb(0xF2600C))
-            case .purple: (Self.rgb(0xB07CFF), Self.rgb(0x5B2BD9))
-            case .red: (Self.rgb(0xFF5C55), Self.rgb(0xD90F23))
-            case .green: (Self.rgb(0x5CDB78), Self.rgb(0x12994A))
-            case .pink: (Self.rgb(0xFF6FA5), Self.rgb(0xE0246E))
-            case .teal: (Self.rgb(0x4FDCE0), Self.rgb(0x0B8CA3))
+            case .blue: (Self.rgb(0x4F7CA8), Self.rgb(0x365B82))
+            case .orange: (Self.rgb(0xB0845A), Self.rgb(0x85603F))
+            case .purple: (Self.rgb(0x7770AB), Self.rgb(0x544E85))
+            case .red: (Self.rgb(0xA8626A), Self.rgb(0x7D434C))
+            case .green: (Self.rgb(0x5F9271), Self.rgb(0x416B50))
+            case .pink: (Self.rgb(0xA8688A), Self.rgb(0x7C4763))
+            case .teal: (Self.rgb(0x4F8F98), Self.rgb(0x356870))
             }
         }
 
