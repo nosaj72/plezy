@@ -2,7 +2,7 @@ import SwiftUI
 import PlezyKit
 
 /// Home: Continue Watching first, then Home's shortcuts (`HomeShortcuts`), then the video playlists and the hubs, each
-/// a shelf (`HubShelf`). A playlist's card plays it shuffled; held, it opens the
+/// a shelf (`HubShelf`), and on Apple TV Home's other actions last (`HomeFooter`). A playlist's card plays it shuffled; held, it opens the
 /// playlist's page (`PlaylistDetailView`), which plays it in order too and pins it.
 /// Nothing sits above the first shelf: no header and no bar buttons on any device; Refresh is also
 /// ⌘R and pull to refresh. While Home loads, a loading shelf in Continue Watching's place (titled, in its cards' shape,
@@ -131,6 +131,9 @@ struct HomeView: View {
                     BrowsePlaceholder(load: state.load, error: state.error, onRetry: store.retry, emptyMessage: T.shared.discover.noContentAvailable)
                         .frame(maxWidth: .infinity, minHeight: 320)
                 }
+                #if os(tvOS)
+                HomeFooter(app: app, shown: state.shortcutsShown, onRefresh: store.refresh)
+                #endif
             }
             .padding(.top, dimens.headingGap)
             .padding(.bottom, dimens.sectionSpacing)
