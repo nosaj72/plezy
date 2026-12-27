@@ -41,6 +41,23 @@ struct LibraryViewMenu: View {
     }
 }
 
+#if os(tvOS)
+/// Behind a library on Apple TV: a dark gray, a little cooler at the top than at the foot, as the Apple TV app has
+/// behind its posters (there it averages 40, 42, 48), instead of the theme's black. A light theme or a coloured one
+/// keeps its own background.
+struct LibraryBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if colorScheme == .dark, [.system, .oled, .dark].contains(ThemeState.shared.theme?.mode) {
+            LinearGradient(colors: [Color(rgb: 0x2A2E38), Color(rgb: 0x272629)], startPoint: .top, endPoint: .bottom)
+        } else {
+            Palette.background
+        }
+    }
+}
+#endif
+
 /// Libraries: the screen's header row (`screenHeader`; tvOS: `collapsedLabelRow`) of filters, the library (named, its
 /// libraries each with its server's name where they come from several; on the Mac its name alone, the sidebar picking
 /// the library), the view (the library's tabs: `LibraryViewMenu`) and on Browse its sort, filters and
@@ -128,6 +145,9 @@ struct LibrariesScreen: View {
             #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        #if os(tvOS)
+        .background { LibraryBackground().ignoresSafeArea() }
+        #endif
         .launchingSheet(state.launching, onCancel: model.store.cancelLaunch)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("libraries.screen")
