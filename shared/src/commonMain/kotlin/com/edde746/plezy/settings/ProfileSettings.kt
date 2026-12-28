@@ -70,6 +70,9 @@ object ProfileSettings {
     /** What this device last agreed on with the person's others about [pinnedPlaylists]. */
     val pinnedPlaylistsAgreement = ProfileSetting<PinAgreement?>("pinned_playlists_agreement", null, PinAgreement.serializer().nullable)
 
+    /** What this device last agreed on with the person's others about the libraries' order ([LibraryPrefs.libraryOrder]). */
+    val libraryOrderAgreement = ProfileSetting<PinAgreement?>("shared_library_order_agreement", null, PinAgreement.serializer().nullable)
+
     /** Watch-together rooms joined or created: `{code, relayScope, name?, lastUsed}`, at most 20. */
     val watchTogetherRecentRooms = ProfileSetting<JsonArray?>("watch_together_recent_rooms", null, JsonArray.serializer().nullable)
 

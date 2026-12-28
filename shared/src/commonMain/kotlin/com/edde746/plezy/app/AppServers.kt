@@ -25,11 +25,14 @@ import com.edde746.plezy.plex.PlexApiCache
 import com.edde746.plezy.plex.PlexClientEnvironment
 import com.edde746.plezy.plex.PlexPlatformConnector
 import com.edde746.plezy.plex.tv.PlexAuthService
+import com.edde746.plezy.presentation.home.PinSync
+import com.edde746.plezy.presentation.libraries.LibraryOrderSync
 import com.edde746.plezy.profiles.ProfileConnectionRegistry
 import com.edde746.plezy.profiles.ProfileIdentity
 import com.edde746.plezy.profiles.Profile
 import com.edde746.plezy.profiles.ProfileServices
 import com.edde746.plezy.profiles.mediaBrowser
+import com.edde746.plezy.profiles.profileUserScope
 import com.edde746.plezy.profiles.updateMediaBrowser
 import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.servers.ConnectivityProbe
@@ -62,6 +65,7 @@ import com.edde746.plezy.servers.WatchActions
 import com.edde746.plezy.servers.WatchStateNotifier
 import com.edde746.plezy.servers.WatchStateStore
 import com.edde746.plezy.settings.AppSettings
+import com.edde746.plezy.settings.ProfileSettings
 import com.edde746.plezy.settings.ServerWatchedThresholds
 import com.edde746.plezy.settings.json.SettingsLocalPlaybackHistoryStore
 import com.edde746.plezy.strings.InterfaceLocale
@@ -277,8 +281,23 @@ class AppServers internal constructor(
             autoRemoveWatchedDownloads = { autoRemoveWatchedDownloads.value },
         )
         watchActions = WatchActions(manager, offlineMode, offlineWatch, watchStates, trackerMarks, scope)
+        val orderSync = platform.sharedValues?.let { values ->
+            LibraryOrderSync(
+                data.libraryPrefs,
+                profiles.activeId.stateIn(scope, SharingStarted.Eagerly, profiles.active.value?.id),
+                PinSync(
+                    values,
+                    // At most 64 bytes, as the pins' key.
+                    key = { id -> "libraries.${profileUserScope(id)}" },
+                    agreed = { id -> data.profileSettings.value(profileUserScope(id), ProfileSettings.libraryOrderAgreement) },
+                    agree = { id, agreement -> data.profileSettings.set(profileUserScope(id), ProfileSettings.libraryOrderAgreement, agreement) },
+                    now = { graph.clock.now().toEpochMilliseconds() },
+                ),
+                scope,
+            )
+        }
         libraries = LibrariesStore(
-            preferences = data.libraryPrefs,
+            preferences = orderSync ?: data.libraryPrefs,
             scope = scope,
             libraryEvents = libraryContent.events,
             onlineServers = store.onlineServersChanges,
@@ -286,6 +305,7 @@ class AppServers internal constructor(
             serverOrder = { manager.serverOrder },
         )
         libraries.initialize(LibrariesFetcher(aggregation::getMediaLibrariesFromAllServers))
+        orderSync?.start(onTaken = libraries::showSavedOrder)
         start()
     }
 

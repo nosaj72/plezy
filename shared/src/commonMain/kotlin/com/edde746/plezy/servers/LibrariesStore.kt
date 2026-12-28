@@ -315,6 +315,14 @@ class LibrariesStore(
         _state.value = current.copy(libraries = if (now === previous) orderedLibraries.toList() else applyLibraryOrder(now, keys))
     }
 
+    /** Shows the libraries in the active profile's saved order, changed from outside ([updateLibraryOrder] shows its own). */
+    suspend fun showSavedOrder() {
+        val started = generation
+        val order = preferences.libraryOrder()
+        if (disposed || generation != started) return
+        _state.value = current.copy(libraries = inOrder(libraries, order))
+    }
+
     /** Drops every library and pending load (profile switch, sign-out); the next sync loads in full. */
     fun clear() {
         if (disposed) return

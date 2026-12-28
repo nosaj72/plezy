@@ -181,7 +181,7 @@ interface AppPlatform {
 
     /**
      * What the person's devices share ([SharedValues]): iCloud's key-value store on Apple TV, for the playlists pinned to
-     * Home. Null elsewhere: those stay on the device.
+     * Home and the libraries' order. Null elsewhere: those stay on the device.
      */
     val sharedValues: SharedValues? get() = null
 

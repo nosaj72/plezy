@@ -116,7 +116,8 @@ data class PinAgreement(val at: Long, val met: Boolean)
 
 /**
  * Where [PinnedPlaylists] meet the person's other devices: [values], each profile's [SharedPins] under [key], and what
- * this device last [agreed] to (kept by [agree]; null before the first). [now] is the time in Unix milliseconds.
+ * this device last [agreed] to (kept by [agree]; null before the first). [now] is the time in Unix milliseconds. The
+ * libraries' order is shared the same way ([com.edde746.plezy.presentation.libraries.LibraryOrderSync]).
  */
 class PinSync(
     internal val values: SharedValues,
@@ -135,11 +136,11 @@ class PinSync(
         }
     }
 
-    /** Shares [keys] as [profileId]'s pins, newer than any this device knows. */
-    internal suspend fun offer(profileId: String, keys: List<String>) {
+    /** Shares [keys] as [profileId]'s pins, newer than any this device knows; [oldest]: but older than any it doesn't. */
+    internal suspend fun offer(profileId: String, keys: List<String>, oldest: Boolean = false) {
         val agreed = agreed(profileId)
         val known = maxOf(agreed?.at ?: 0, read(profileId)?.at ?: 0)
-        val at = maxOf(now(), known + 1)
+        val at = if (oldest) known + 1 else maxOf(now(), known + 1)
         agree(profileId, PinAgreement(at, met = agreed?.met == true))
         values.write(key(profileId), Json.encodeToString(SharedPins.serializer(), SharedPins(at, keys)))
     }
