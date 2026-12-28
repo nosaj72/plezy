@@ -383,6 +383,9 @@ struct LibraryPagedGrid: View {
                     .padding(.vertical, dimens.focusRoom + 4)
                     .scrollsBackToTop()
                 }
+                #if os(tvOS)
+                .hidesLabelRow()
+                #endif
                 .scrollIndicators(.hidden)
                 .reportsScrolling(onScrolling, moved: onMove)
                 .onChange(of: jump) { _, jump in
@@ -434,6 +437,7 @@ struct LibraryPagedGrid: View {
                     .background {
                         ScrollStandIn(scrolled: collectionScrolled) { collection.backToTop() }
                     }
+                    .hidesLabelRow(scrolled: collectionScrolled)
             } else {
                 lazyGrid(list: list)
             }
@@ -970,6 +974,9 @@ private struct FolderTreeList: View {
                     .padding(.vertical, 8)
                     .scrollsBackToTop()
                 }
+                #if os(tvOS)
+                .hidesLabelRow()
+                #endif
                 .refreshable { store.refreshTab() }
                 #if os(tvOS)
                 // Picked in the sidebar: focus onto the first folder.
@@ -1087,6 +1094,9 @@ struct GenresTab: View {
                     .padding(.vertical, dimens.focusRoom + 4)
                     .scrollsBackToTop()
                 }
+                #if os(tvOS)
+                .hidesLabelRow()
+                #endif
                 .refreshable { store.refreshTab() }
             }
         }

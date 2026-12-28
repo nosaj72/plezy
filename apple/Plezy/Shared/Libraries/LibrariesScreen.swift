@@ -89,11 +89,17 @@ struct LibrariesScreen: View {
     @State private var browseObservation: BrowseObservation?
     /// The row has shown whole once: the library picker stays while another library's options load.
     @State private var rowShownOnce = false
+    #if !os(macOS)
+    /// The pages whose content is scrolled up under the top of the screen, each by its own (`tabs`).
+    @State private var scrolledTabs: Set<LibraryTab> = []
+    #endif
+    #if os(tvOS)
+    /// A shoulder button put focus on the view menu: the row shows for it, though the tab's page is scrolled down.
+    @State private var rowHeld = false
+    #endif
     #if os(iOS)
     /// The page the tabs' pager rests on (iPhone, iPad), following the selected tab and selecting the one swiped to.
     @State private var page: LibraryTab?
-    /// The pages whose content is scrolled up under the top of the screen, each by its own (`tabs`).
-    @State private var scrolledTabs: Set<LibraryTab> = []
     /// The safe area at the pager's sides, which its pages take inside them (`tabs`).
     @State private var pageSides = EdgeInsets()
     #endif
@@ -123,7 +129,8 @@ struct LibrariesScreen: View {
             content(state)
                 .environment(\.tabBarHoldsFocus, shoulderTab != nil && shoulderTab == state.tab)
                 .environment(\.shownLibrary, state.selected?.globalKey)
-                .collapsedLabelRow {
+                // Scrolled down, the posters run up to the screen's top: the row makes way, back at the page's top.
+                .collapsedLabelRow(hidden: scrolledTabs.contains(state.tab) && !rowHeld) {
                     filters(state)
                     tvActions(state)
                 }
@@ -158,6 +165,9 @@ struct LibrariesScreen: View {
             selected: { model.state.state.tab }
         ) { tab in
             shoulderTab = tab
+            #if os(tvOS)
+            rowHeld = true
+            #endif
             model.store.selectTab(tab: tab)
             viewMenuFocused = true
         }
@@ -170,12 +180,15 @@ struct LibrariesScreen: View {
         #endif
         .onChange(of: state.selected?.globalKey, initial: true) {
             mounted = [state.tab]
-            #if os(iOS)
-            // The pager is made anew, each page at its top.
+            #if !os(macOS)
+            // The pages are made anew, each at its top.
             scrolledTabs = []
             #endif
         }
         .onChange(of: state.tab) { _, tab in mounted.insert(tab) }
+        #if os(tvOS)
+        .onChange(of: viewMenuFocused) { _, focused in if !focused { rowHeld = false } }
+        #endif
         .onChange(of: optionsShown(state), initial: true) { _, shown in
             if shown { rowShownOnce = true }
         }
@@ -544,6 +557,12 @@ struct LibrariesScreen: View {
             if scrolled { scrolledTabs.insert(tab) } else { scrolledTabs.remove(tab) }
         }
         #endif
+        #if os(tvOS)
+        // Told by the page's scroll view (`hidesLabelRow`).
+        .environment(\.scrolledUnderTop, ScrolledUnderTop(page: tab) { scrolled in
+            if scrolled { scrolledTabs.insert(tab) } else { scrolledTabs.remove(tab) }
+        })
+        #endif
         #if !os(iOS)
         // Out of sight, out of reach: no focus or clicks for a tab under the shown one.
         .opacity(active ? 1 : 0)
@@ -592,8 +611,47 @@ private extension View {
         }
     }
 }
+#endif
 
-/// A Libraries page's report of whether its content is scrolled up under the top of the screen (`onScrolledUnderTop`):
+#if os(tvOS)
+extension View {
+    /// A Libraries page's vertical scroll view: the row on the collapsed sidebar label's line hides while it is scrolled
+    /// down from its top (`collapsedLabelRow`). A scroll view that goes (its page reloads, fails or empties) brings the
+    /// row back.
+    func hidesLabelRow() -> some View { modifier(HidesLabelRow()) }
+
+    /// The same for a page whose collection view tells whether it is `scrolled`.
+    func hidesLabelRow(scrolled: Bool) -> some View { modifier(LabelRowReport(scrolled: scrolled)) }
+}
+
+private struct HidesLabelRow: ViewModifier {
+    @State private var scrolled = false
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.contentInsets.top > CollapsedTabLabel.scrollSlack } action: { scrolled = $1 }
+            .hidesLabelRow(scrolled: scrolled)
+    }
+}
+
+private struct LabelRowReport: ViewModifier {
+    let scrolled: Bool
+
+    @Environment(\.scrolledUnderTop) private var scrolledUnderTop
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: scrolled) { scrolledUnderTop?.report(scrolled) }
+            // Told again as the page shows from under a screen pushed over it.
+            .onAppear { scrolledUnderTop?.report(scrolled) }
+            .onDisappear { scrolledUnderTop?.report(false) }
+    }
+}
+#endif
+
+#if !os(macOS)
+/// A Libraries page's report of whether its content is scrolled up under the top of the screen (`onScrolledUnderTop`,
+/// Apple TV's `hidesLabelRow`):
 /// one for as long as the page is.
 struct ScrolledUnderTop: Equatable {
     let page: LibraryTab
@@ -616,9 +674,10 @@ extension EnvironmentValues {
     /// The times the Libraries tab was picked again while it showed (`LibrariesDestination`): each brings the shown
     /// tab's or the downloads' scroll views back to their tops (`scrollsBackToTop`).
     @Entry var scrollToTopRequests = 0
-    #if os(iOS)
+    #if !os(macOS)
     /// Tells a Libraries page whether its content is scrolled up under the top of the screen (`onScrolledUnderTop`), from
-    /// a scroll view SwiftUI's scroll geometry doesn't reach (the grid's collection view).
+    /// a scroll view SwiftUI's scroll geometry doesn't reach (the grid's collection view); Apple TV: from each of its
+    /// scroll views (`hidesLabelRow`).
     @Entry var scrolledUnderTop: ScrolledUnderTop?
     #endif
 }
@@ -937,6 +996,9 @@ private struct RecommendedTab: View {
                     .padding(.vertical, dimens.sectionSpacing / 2)
                     .scrollsBackToTop()
                 }
+                #if os(tvOS)
+                .hidesLabelRow()
+                #endif
                 .scrollIndicators(.hidden)
                 .refreshable { store.refreshTab() }
             }

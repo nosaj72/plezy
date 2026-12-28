@@ -574,7 +574,12 @@ final class CardCollectionModel: NSObject, UICollectionViewDelegate, UICollectio
     /// the top.
     private func report() {
         guard let view, let props else { return }
-        let under = view.contentOffset.y + view.adjustedContentInset.top > 0.5
+        #if os(tvOS)
+        let slack = CollapsedTabLabel.scrollSlack
+        #else
+        let slack: CGFloat = 0.5
+        #endif
+        let under = view.contentOffset.y + view.adjustedContentInset.top > slack
         if under != scrolledUnderTop, let tell = props.onScrolledUnderTop {
             scrolledUnderTop = under
             tell(under)

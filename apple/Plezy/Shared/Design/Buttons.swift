@@ -382,6 +382,9 @@ enum CollapsedTabLabel {
     static let height: CGFloat = 60
     static let midY: CGFloat = 80
     static let capsuleInset: CGFloat = 12
+    /// How far a page scrolls before its row on the line hides (`collapsedLabelRow`): its first cards are still under
+    /// the row, which so is back, ready for Up, before a scroll to the top has quite settled.
+    static let scrollSlack: CGFloat = 30
 }
 
 extension EnvironmentValues {
@@ -397,13 +400,15 @@ extension View {
     /// `self` under a row of `controls` on the collapsed sidebar label's line, trailing, in the label's size and look
     /// (`collapsedLabelLine`); `self` from the page's top safe area on. Up from any column of `self` lands in the row,
     /// and Down from the row on the element Up left where `self` keeps its focus for it (`returnsFocus`).
-    func collapsedLabelRow(@ViewBuilder _ controls: () -> some View) -> some View {
-        modifier(CollapsedLabelRow(controls: controls()))
+    /// `hidden`: out of sight and out of focus's reach, as the system's label is while the page is scrolled down.
+    func collapsedLabelRow(hidden: Bool = false, @ViewBuilder _ controls: () -> some View) -> some View {
+        modifier(CollapsedLabelRow(hidden: hidden, controls: controls()))
     }
 }
 
 /// A page's row on the collapsed sidebar label's line (`collapsedLabelRow`).
 private struct CollapsedLabelRow<Controls: View>: ViewModifier {
+    let hidden: Bool
     let controls: Controls
 
     @Environment(\.screenSides) private var sides
@@ -426,6 +431,11 @@ private struct CollapsedLabelRow<Controls: View>: ViewModifier {
                 // The whole line, so Up from any column lands in the row.
                 .contentShape(Rectangle())
                 .focusSection()
+                .opacity(hidden ? 0 : 1)
+                .offset(y: hidden ? -CollapsedTabLabel.height : 0)
+                .animation(.easeInOut(duration: 0.25), value: hidden)
+                .disabled(hidden)
+                .accessibilityHidden(hidden)
             content
         }
         .padding(.top, rowTop)
