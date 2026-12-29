@@ -54,6 +54,8 @@ struct Dimens: Sendable {
     /// Force TV mode on an iPhone, an iPad or the Mac: the device's own poster widths (`posterWidth`,
     /// `gridPosterMaxWidth`), which its grids size from (`grid`).
     var devicePosters: (width: CGFloat, max: CGFloat?)?
+    /// Home's space over its first row; nil for the headings' gap (`headingGap`).
+    var topPadding: CGFloat?
     /// The widths of a row's cards (`cardWidth`), set for each page (`rows(width:appearance:)`).
     private var rowCards = RowCards()
 
@@ -83,15 +85,17 @@ struct Dimens: Sendable {
     }
 
     #if os(tvOS)
-    /// Home's on Apple TV: the rows' cards nine tenths of the page's and less space around and between the rows, so
-    /// Continue Watching, the libraries' tiles and the playlists with their names all show whole as Home opens. The
+    /// Home's on Apple TV: the rows' cards nine tenths of the page's and its rows spaced so that Continue
+    /// Watching, the libraries' tiles and the playlists with their names fill the screen as Home opens: all whole, and
+    /// the next row's heading just past the screen's foot (`topPadding` counts too). The
     /// room a card lifts into stays: about a twentieth of its height at each side (`PosterCard.focusGrowth`).
     var home: Dimens {
         var dimens = self
         dimens.rowCards = RowCards(
             poster: (rowCards.poster * 0.9).rounded(), square: (rowCards.square * 0.9).rounded(), wide: (rowCards.wide * 0.9).rounded()
         )
-        dimens.sectionSpacing = 16
+        dimens.sectionSpacing = 56
+        dimens.topPadding = 40
         dimens.headingGap = 16
         dimens.focusRoom = 16
         return dimens

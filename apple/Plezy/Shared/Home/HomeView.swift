@@ -145,7 +145,7 @@ struct HomeView: View {
                 HomeFooter(app: app, shown: state.shortcutsShown, onRefresh: store.refresh)
                 #endif
             }
-            .padding(.top, dimens.headingGap)
+            .padding(.top, dimens.topPadding ?? dimens.headingGap)
             .padding(.bottom, dimens.sectionSpacing)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .contain)
