@@ -4,6 +4,7 @@ import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.format.formatDurationTextual
 import com.edde746.plezy.image.Artwork
 import com.edde746.plezy.image.ImageKind
+import com.edde746.plezy.image.titledBackdropKey
 import com.edde746.plezy.model.EpisodePosterMode
 import com.edde746.plezy.model.MediaHub
 import com.edde746.plezy.model.MediaItem
@@ -31,6 +32,8 @@ import com.edde746.plezy.model.CardShape as ItemShape
  *   own title and captioned by its number and runtime, without the show's name or a season link.
  * @param titleOnBackdrop the card shows its movie's or show's background with the title's logo over it, an episode its
  *   show's ([continueWatching]).
+ * @param titledBackdrops horizontal images with the title in them ([com.edde746.plezy.image.TitledBackdrops]), which
+ *   [titleOnBackdrop]'s cards show instead of the background and logo where their title has one.
  */
 data class CardOptions(
     val episodePosterMode: EpisodePosterMode = EpisodePosterMode.EPISODE_THUMBNAIL,
@@ -41,6 +44,7 @@ data class CardOptions(
     val mixedHub: Boolean = false,
     val showTitleImplied: Boolean = false,
     val titleOnBackdrop: Boolean = false,
+    val titledBackdrops: Map<String, String> = emptyMap(),
 ) {
     /** Continue Watching's cards: all wide whatever the episode poster mode, each title's logo over its background. */
     fun continueWatching(): CardOptions =
@@ -64,6 +68,7 @@ fun MediaItem.toCardUi(client: MediaBackend?, options: CardOptions = CardOptions
     val titleImplied = options.showTitleImplied && kind == MediaKind.EPISODE
     val still = Artwork.of(client, posterThumb(mode, options.mixedHub), shape.imageKind())
     val backdrop = if (options.titleOnBackdrop && isVideoContent) Artwork.of(client, heroBackdropPaths.firstOrNull(), shape.imageKind()) else null
+    val titled = if (options.titleOnBackdrop) titledBackdropKey?.let(options.titledBackdrops::get)?.let(Artwork::fixed) else null
     val blurred = spoiler && mode == EpisodePosterMode.EPISODE_THUMBNAIL
     val seasonLink = if (kind == MediaKind.EPISODE && parentIndex != null && parentId != null) detailRouteOf(this) else null
     return MediaCardUi(
@@ -72,18 +77,20 @@ fun MediaItem.toCardUi(client: MediaBackend?, options: CardOptions = CardOptions
         caption = gridCaption(options.showEpisodeNumber, titleImplied),
         shape = shape,
         placeholder = placeholderKind(kind),
-        artwork = backdrop ?: still,
+        artwork = titled ?: backdrop ?: still,
         fallbackArtwork = when {
+            titled != null -> backdrop ?: still.takeIf { !blurred }
             // A fallback shows sharp, so not a spoiler's still.
             backdrop != null -> still.takeIf { it != backdrop && !blurred }
             // 16:9 thumbs never fall back; posters and squares do.
             shape == CardShape.WIDE -> null
             else -> Artwork.of(client, posterThumbFallback(mode, options.mixedHub), shape.imageKind())
         },
-        blurred = blurred && backdrop == null,
+        blurred = blurred && backdrop == null && titled == null,
         backdrops = heroBackdropPaths.mapNotNull { Artwork.of(client, it, ImageKind.ART) },
         logo = Artwork.of(client, clearLogoPath, ImageKind.HERO_LOGO),
         titleOnArtwork = backdrop != null,
+        titleInArtwork = titled != null,
         summary = if (spoiler) null else summary?.takeIf { it.isNotBlank() },
         metadata = heroMetadata(),
         watched = showsWatched(options),

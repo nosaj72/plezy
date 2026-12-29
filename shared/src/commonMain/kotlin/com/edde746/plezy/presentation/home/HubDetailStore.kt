@@ -83,6 +83,8 @@ class HubDetailStore(
     removals: Flow<RemovalEvent> = emptyFlow(),
     /** The items deleted, here or by another app. */
     deletions: Flow<DeletionEvent> = emptyFlow(),
+    /** Emits when [toCard] would make the cards anew. */
+    cardChanges: Flow<Any?> = emptyFlow(),
 ) {
     private val scope = parentScope.childScope()
     private val removed = RemovedItems { event, item ->
@@ -133,6 +135,7 @@ class HubDetailStore(
         }
         scope.launch { removals.collect { pages.onRemoval(removed, it) } }
         scope.launch { deletions.collect(::onDeletion) }
+        scope.launch { cardChanges.collect { show() } }
     }
 
     /** Takes a deleted item, and what it held, out; a page on its way starts anew, its rows having moved up. */

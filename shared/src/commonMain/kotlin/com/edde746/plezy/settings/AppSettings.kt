@@ -6,6 +6,7 @@ import com.edde746.plezy.data.settings.DeviceSetting
 import com.edde746.plezy.data.settings.DeviceSettingsRepository
 import com.edde746.plezy.data.settings.DolbyVisionConversion
 import com.edde746.plezy.data.settings.SkipMode
+import com.edde746.plezy.image.RememberedBackdrop
 import com.edde746.plezy.lang.LanguageTags
 import com.edde746.plezy.model.EpisodePosterMode
 import com.edde746.plezy.model.FormFactor
@@ -443,6 +444,9 @@ object AppSettings {
     /** When the anime mappings were last checked (epoch ms) and their ETag. */
     val animeMappingsEtag = nullableString("anime_mappings_etag", SettingPolicy.NONE)
     val animeMappingsLastCheck = AppSetting<Long?>("anime_mappings_last_check", null, Long.serializer().nullable)
+
+    /** TMDB's horizontal images with the title in them, as last looked up (`TitledBackdrops`). */
+    val titledBackdrops = setting("titled_backdrops", emptyList(), ListSerializer(RememberedBackdrop.serializer()), SettingPolicy.NONE)
 
     // ---- Runtime state, identity -------------------------------------------------------------------------------------
 

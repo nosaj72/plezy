@@ -327,12 +327,20 @@ struct CardArtworkShape: Shape {
 /// card says (`blurred`: an unwatched episode's own still while spoilers are hidden). The quality labels down the
 /// leading corner, the watched check or the unwatched count at the trailing one, the progress along the foot
 /// (`ArtworkProgress`). A card whose artwork is its background (`titleOnArtwork`) has its title's logo over it
-/// (`CardTitleArt`).
+/// (`CardTitleArt`), unless the image shown has the title in it already (`titleInArtwork`).
 struct CardArtwork: View {
     let card: MediaCardUi
     let size: CGSize
 
     @Environment(\.cardCaptions) private var captions
+    /// The key of the artwork with the title in it that failed, so its fallback gets the title over it.
+    @State private var failedTitled: String?
+
+    /// The card shows an image with the title in it, not the fallback.
+    private var showsTitledArtwork: Bool {
+        guard card.titleInArtwork, let primary = card.primaryArtwork, primary.isEqual(card.artwork) else { return false }
+        return primary.key != failedTitled
+    }
 
     var body: some View {
         ZStack {
@@ -343,11 +351,12 @@ struct CardArtwork: View {
             } onResult: { outcome in
                 if outcome == .failed, let primary, primary.isEqual(card.artwork), card.fallbackArtwork != nil {
                     FailedArtwork.shared.remember(artwork: primary)
+                    if card.titleInArtwork { failedTitled = primary.key }
                 }
             }
         }
         .frame(width: size.width, height: size.height)
-        .overlay { if card.titleOnArtwork { CardTitleArt(card: card, size: size) } }
+        .overlay { if card.titleOnArtwork, !showsTitledArtwork { CardTitleArt(card: card, size: size) } }
         // One overlay for the marks a card may have, most cards none: each the artwork's size, its mark at its corner.
         .overlay { CardMarks(card: card) }
     }

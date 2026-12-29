@@ -76,6 +76,25 @@ class MediaCardsTest {
     }
 
     @Test
+    fun aTitledImageTakesTheBackgroundsPlaceWhichStaysItsFallback() {
+        val episode = testMediaItem("e", MediaKind.EPISODE, "server-a", thumbPath = "/still", clearLogoPath = "/logo", grandparentId = "show")
+            .copy(grandparentArtPath = "/show-art")
+        val movie = testMediaItem("m", MediaKind.MOVIE, "server-a", artPath = "/movie-art")
+        val options = CardOptions(hideSpoilers = true, titledBackdrops = mapOf("server-a:show" to "https://image/titled.jpg"))
+
+        val (titled, plain) = listOf(episode, movie).map { it.toCardUi(backend, options.continueWatching()) }
+        assertEquals("https://image/titled.jpg", titled.artwork?.path)
+        assertEquals("/show-art", titled.fallbackArtwork?.path)
+        assertEquals(listOf(true, true), listOf(titled.titleInArtwork, titled.titleOnArtwork), "the fallback gets the logo")
+        assertEquals("/movie-art", plain.artwork?.path)
+        assertEquals(false, plain.titleInArtwork)
+
+        assertEquals(false, episode.toCardUi(backend, options).titleInArtwork, "only Continue Watching's cards")
+        val bare = episode.copy(grandparentArtPath = null).toCardUi(backend, options.continueWatching())
+        assertEquals(listOf(null, false), listOf(bare.fallbackArtwork, bare.blurred), "an unwatched episode's still stays hidden")
+    }
+
+    @Test
     fun aRowTheServerCallsMixedKeepsThePostersOfItsMoviesAlone() {
         val row = mixedRow(item("a", MediaKind.MOVIE), item("b", MediaKind.MOVIE)).toHubUi(null)
 

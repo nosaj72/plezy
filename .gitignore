@@ -52,3 +52,5 @@ __pycache__/
 
 # This fork: the local Apple team ID (apple/generate.sh)
 /apple/.team-id
+# This fork: the TMDB API Read Access Token (shared/build.gradle.kts, generateTmdbConfig)
+/apple/.tmdb-token

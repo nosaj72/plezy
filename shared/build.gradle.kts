@@ -254,6 +254,21 @@ val generateCrashReportConfig = registrations(
     prefix = "plezy.crashReports",
     fields = mapOf("dsn" to "PLEZY_SENTRY_DSN"),
 )
+// TMDB's API Read Access Token, for the horizontal images with the title in them on Continue Watching's cards
+// (TitledBackdrops): the uncommitted apple/.tmdb-token where neither the property nor the variable is given, else blank,
+// which leaves them out.
+val generateTmdbConfig = registrations(
+    task = "generateTmdbConfig",
+    objectName = "com.edde746.plezy.image.BuildTmdbConfig",
+    visibility = "internal",
+    configType = "TmdbConfig",
+    doc = "This build's TMDB access; a blank token leaves the titled backdrops out.",
+    prefix = "plezy.tmdb",
+    fields = mapOf("token" to "PLEZY_TMDB_TOKEN"),
+    defaults = mapOf(
+        "token" to providers.fileContents(rootProject.layout.projectDirectory.file("apple/.tmdb-token")).asText.orNull.orEmpty().trim(),
+    ),
+)
 generateCrashReportConfig.configure {
     val head = providers.exec {
         commandLine("git", "rev-parse", "HEAD")
@@ -269,6 +284,7 @@ kotlin.sourceSets.commonMain {
     kotlin.srcDir(generateTrackerConfig)
     kotlin.srcDir(generateDiscordConfig)
     kotlin.srcDir(generateCrashReportConfig)
+    kotlin.srcDir(generateTmdbConfig)
 }
 
 // Persistence (SQLDelight). databases/<N>.db is the schema version N as a release shipped it; `check` runs

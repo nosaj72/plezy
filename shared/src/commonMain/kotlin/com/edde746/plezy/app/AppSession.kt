@@ -32,6 +32,8 @@ import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.AccountRef
 import com.edde746.plezy.model.ServerId
+import com.edde746.plezy.image.BuildTmdbConfig
+import com.edde746.plezy.image.TitledBackdrops
 import com.edde746.plezy.model.isContinueWatchingHub
 import com.edde746.plezy.model.buildGlobalKey
 import com.edde746.plezy.music.MusicPlaybackService
@@ -1155,6 +1157,15 @@ class AppSession(
         )
     }.stateIn(scope, SharingStarted.Eagerly, CardOptions())
 
+    /** TMDB's horizontal images with the title in them, for Home's Continue Watching and its View all. */
+    private val titledBackdrops =
+        TitledBackdrops(graph.http, BuildTmdbConfig.config, servers.store::client, graph.data.deviceSettings, graph.clock, scope)
+
+    /** [cardOptions] with the [titledBackdrops] found so far. */
+    private val homeCardOptions: StateFlow<CardOptions> =
+        combine(cardOptions, titledBackdrops.state) { options, titled -> options.copy(titledBackdrops = titled) }
+            .stateIn(scope, SharingStarted.Eagerly, cardOptions.value)
+
     private val useGlobalHubs = setting(AppSettings.useGlobalHubs)
     private val showServerNameOnHubs = setting(AppSettings.showServerNameOnHubs)
     private val mutableDiscover = MutableStateFlow(newDiscover(profiles.active.value?.id))
@@ -1383,6 +1394,9 @@ class AppSession(
             combine(mutableDiscover, profiles.bindState.map { !it.unsettled }.distinctUntilChanged()) { store, settled -> store to settled }
                 .collect { (store, settled) -> if (settled) store.load() }
         }
+        scope.launch {
+            mutableDiscover.flatMapLatest { store -> store.state.map { it.onDeck } }.distinctUntilChanged().collect(titledBackdrops::want)
+        }
         // The TV's home screen shows Home's Continue Watching.
         HomeScreenSync(
             SystemShelf(platform.homeScreen) { graph.clock.now().toEpochMilliseconds() },
@@ -1414,7 +1428,7 @@ class AppSession(
             HomeStore(
                 discover,
                 servers.store::client,
-                cardOptions,
+                homeCardOptions,
                 showServerNameOnHubs,
                 servers.watchState,
                 mediaActions,
@@ -1438,7 +1452,7 @@ class AppSession(
         val data = discover.state.value
         val toCard = { continueWatching: Boolean ->
             { item: MediaItem ->
-                val options = cardOptions.value
+                val options = homeCardOptions.value
                 item.toCardUi(ServerId.tryParse(item.serverId)?.let(servers.store::client), if (continueWatching) options.continueWatching() else options)
             }
         }
@@ -1447,7 +1461,7 @@ class AppSession(
                 HubDetailStore(
                     HomeStore.continueWatchingHub(data.onDeck, data.hasMoreContinueWatching),
                     client = { null },
-                    loadItems = discover::loadAllContinueWatching,
+                    loadItems = { discover.loadAllContinueWatching().also(titledBackdrops::want) },
                     toCard = toCard(true),
                     parentScope = scope,
                     watchStates = servers.watchStates.events,
@@ -1455,6 +1469,7 @@ class AppSession(
                     clientOf = { item -> ServerId.tryParse(item.serverId)?.let(servers.store::client) },
                     removals = servers.removals.events,
                     deletions = servers.deletions.events,
+                    cardChanges = titledBackdrops.state.drop(1),
                 )
             }
         } else {
