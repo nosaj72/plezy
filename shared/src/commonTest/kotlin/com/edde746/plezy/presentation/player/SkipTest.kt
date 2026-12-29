@@ -366,16 +366,58 @@ class SkipTest {
     // Credits and up next
 
     @Test
-    fun theCreditsBringUpNextWithTheProfilesCountdown() = playerTest {
+    fun theCreditsOfferUpNextAndPlayOutToTheCountdownBeforeTheEnd() = playerTest {
         sessionInfo { it.copy(nextEpisode = next) }
         clipAt(43.0)
         assertNull(state.prompt)
         position(44.0)
-        assertEquals(upNext(progress = 0f, secondsLeft = 10), state.prompt, "up next is the credits' skip")
+        assertEquals(upNext(progress = null), state.prompt, "up next is the credits' skip, without a countdown")
+        advance(5.seconds)
+        position(49.0)
+        assertEquals(0, session.nextEpisodes, "the credits play")
+        position(50.0)
+        assertEquals(upNext(progress = 0f, secondsLeft = 10), state.prompt, "the countdown's length before the end")
         advance(5.seconds)
         assertEquals(0.5f, state.prompt?.progress)
         advance(5.seconds)
         assertEquals(1, session.nextEpisodes)
+    }
+
+    @Test
+    fun pressingUpNextInTheCreditsPlaysTheNextEpisode() = playerTest {
+        sessionInfo { it.copy(nextEpisode = next) }
+        clipAt(44.0)
+        dispatch(state.prompt!!.command)
+        assertEquals(1, session.nextEpisodes)
+    }
+
+    @Test
+    fun inputInTheCreditsBeforeTheCountdownLeavesTheAutoPlay() = playerTest {
+        sessionInfo { it.copy(nextEpisode = next) }
+        clipAt(44.0)
+        input(InputEvent.PointerMove)
+        position(50.0)
+        assertEquals(10, state.prompt?.secondsLeft)
+        advance(10.seconds)
+        assertEquals(1, session.nextEpisodes)
+    }
+
+    @Test
+    fun seekingBackIntoTheCreditsStopsTheCountdown() = playerTest {
+        sessionInfo { it.copy(nextEpisode = next) }
+        clipAt(50.0)
+        assertEquals(10, state.prompt?.secondsLeft)
+        position(45.0)
+        assertEquals(upNext(progress = null), state.prompt)
+        advance(20.seconds)
+        assertEquals(0, session.nextEpisodes)
+    }
+
+    @Test
+    fun creditsShorterThanTheCountdownCountDownFromTheirStart() = playerTest {
+        sessionInfo { it.copy(nextEpisode = next.copy(countdownSeconds = 30)) }
+        clipAt(44.0)
+        assertEquals(16, state.prompt?.secondsLeft)
     }
 
     @Test
@@ -393,10 +435,13 @@ class SkipTest {
     }
 
     @Test
-    fun aZeroCountdownPlaysTheNextEpisodeAtTheCredits() = playerTest {
+    fun aZeroCountdownPlaysTheNextEpisodeAtTheEndOfTheCredits() = playerTest {
         sessionInfo { it.copy(nextEpisode = next.copy(countdownSeconds = 0)) }
         clipAt(43.0)
         position(44.0)
+        assertEquals(upNext(progress = null), state.prompt)
+        assertEquals(0, session.nextEpisodes, "the credits play")
+        engineState { it.copy(positionSeconds = 60.0, eof = true, paused = true) }
         assertEquals(1, session.nextEpisodes)
     }
 

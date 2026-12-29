@@ -52,6 +52,7 @@ import dev.edde746.mpv.engine.PlayerEngine
 import dev.edde746.mpv.engine.ShaderFile
 import dev.edde746.mpv.engine.ShaderFiles
 import dev.edde746.mpv.engine.ShaderPreset
+import dev.edde746.mpv.engine.SkipKind
 import dev.edde746.mpv.engine.SkipSegment
 import dev.edde746.mpv.engine.SkipSegments
 import dev.edde746.mpv.engine.Track
@@ -129,7 +130,8 @@ import kotlin.time.TimeSource
  * - Up next ([UpNextPrompt]) comes up where the video's credits start (from its chapters, [SkipSegments]) and otherwise
  *   the profile's countdown ([NextEpisode.countdownSeconds]) before the end, as one button with the next episode's code
  *   and name; with the session's [NextEpisode.autoplay] on it counts down played time and then plays the next episode,
- *   and it only offers it otherwise.
+ *   and it only offers it otherwise. Credits that don't skip on their own play out: from their start the button is
+ *   plain, and the countdown runs over the video's last seconds.
  * - An episode of a series has previous and next episode buttons ([PlayerUiState.episodes]), both always there, each
  *   disabled without an episode that way; in a room only the host changes the episode.
  * - Intros, recaps and credits from the chapters get a skip button ([SkipPrompt]) as the profile has them
@@ -2626,7 +2628,10 @@ class PlayerStore(
             else -> duration
         }
         // A server that stopped this playback lets the video play out, but the next one waits for the viewer.
-        val countdown = next?.countdownSeconds?.takeIf { next.autoplay && !info.stoppedByServer }
+        // Credits that don't skip on their own play out: the button waits plain until the countdown's length before the end.
+        val creditsPlay = credits != null && next != null && !info.skipping.skipsOnItsOwn(SkipKind.CREDITS) &&
+            !atItemEnd() && displayPosition() < duration - next.countdownSeconds
+        val countdown = next?.countdownSeconds?.takeIf { next.autoplay && !info.stoppedByServer && !creditsPlay }
         // While the skip button counts down to the next episode, it is up next; while the sleep timer asks whether
         // anyone is still watching, up next waits for the answer.
         val held = skip.counting && skip.segment?.toEnd == true || sleep.asking != null
