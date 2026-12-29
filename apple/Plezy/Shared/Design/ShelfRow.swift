@@ -18,6 +18,7 @@ import GameController
 ///   - id: the key path of an item's stable identity.
 ///   - loading: the row is loading: a spinner in the heading, before `action`, centred on the title's line, which keeps
 ///     its height; none at all while idle (a hidden spinner still costs every shelf a platform view).
+///   - titled: the heading shows; without it the row is its cards alone, as Home's first rows are on Apple TV.
 ///   - action: a trailing element in the heading (View all, the hub's server).
 ///   - end: a card after the last item (a hub's View all card on tvOS).
 struct ShelfRow<Data: RandomAccessCollection, ID: Hashable, Action: View, Content: View, End: View>: View {
@@ -25,6 +26,7 @@ struct ShelfRow<Data: RandomAccessCollection, ID: Hashable, Action: View, Conten
     let items: Data
     let id: KeyPath<Data.Element, ID>
     var loading = false
+    var titled = true
     @ViewBuilder var action: () -> Action
     @ViewBuilder var content: (Data.Element) -> Content
     @ViewBuilder var end: () -> End
@@ -35,40 +37,44 @@ struct ShelfRow<Data: RandomAccessCollection, ID: Hashable, Action: View, Conten
 
     var body: some View {
         VStack(alignment: .leading, spacing: dimens.headingGap) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title)
-                    .font(shelfTitleFont)
-                    .foregroundStyle(Palette.onBackground)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: dimens.gutter)
-                // A line of the title's font, which lines up with the title's, the spinner centred on it. A spinner's
-                // text baseline is its top, which would put its top on the title's baseline: moved to its bottom, under
-                // the line's, the line's sets the slot's. The Mac's regular spinner (32 pt) is taller than the line and
-                // would push the cards down from the heading: there it is the small one.
-                ZStack {
-                    Text(verbatim: " ").font(shelfTitleFont).hidden()
-                    if loading {
-                        ProgressView()
-                            #if os(macOS)
-                            .controlSize(.small)
-                            #endif
-                            .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
-                    }
-                }
-                // On the title's baseline but no height of its own in the heading: its smaller line, set lower on the
-                // baseline, would reach a fraction of a point under the title's, so a heading with View all would sit
-                // taller than one without. None (no slot, so no gap before it) where the row has no action.
-                if Action.self != EmptyView.self {
-                    action().frame(height: 0)
-                }
-            }
-            .padding(sides.insets)
+            if titled { heading }
             cards
                 .scrollClipDisabled()
                 .clearOfVerticalBar()
                 .shelfFocusSection()
         }
+    }
+
+    private var heading: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title)
+                .font(shelfTitleFont)
+                .foregroundStyle(Palette.onBackground)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: dimens.gutter)
+            // A line of the title's font, which lines up with the title's, the spinner centred on it. A spinner's
+            // text baseline is its top, which would put its top on the title's baseline: moved to its bottom, under
+            // the line's, the line's sets the slot's. The Mac's regular spinner (32 pt) is taller than the line and
+            // would push the cards down from the heading: there it is the small one.
+            ZStack {
+                Text(verbatim: " ").font(shelfTitleFont).hidden()
+                if loading {
+                    ProgressView()
+                        #if os(macOS)
+                        .controlSize(.small)
+                        #endif
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
+                }
+            }
+            // On the title's baseline but no height of its own in the heading: its smaller line, set lower on the
+            // baseline, would reach a fraction of a point under the title's, so a heading with View all would sit
+            // taller than one without. None (no slot, so no gap before it) where the row has no action.
+            if Action.self != EmptyView.self {
+                action().frame(height: 0)
+            }
+        }
+        .padding(sides.insets)
     }
 
     /// The cards' row, scrolling sideways, with room under the cards for the focused one to lift (tvOS) or its focus
@@ -115,10 +121,11 @@ extension ShelfRow where End == EmptyView {
         items: Data,
         id: KeyPath<Data.Element, ID>,
         loading: Bool = false,
+        titled: Bool = true,
         @ViewBuilder action: @escaping () -> Action,
         @ViewBuilder content: @escaping (Data.Element) -> Content
     ) {
-        self.init(title: title, items: items, id: id, loading: loading, action: action, content: content, end: { EmptyView() })
+        self.init(title: title, items: items, id: id, loading: loading, titled: titled, action: action, content: content, end: { EmptyView() })
     }
 }
 
@@ -137,6 +144,8 @@ extension ShelfRow where Action == EmptyView, End == EmptyView {
 /// `HubShelf.focusKey`.
 struct HubShelf: View {
     let hub: HubUi
+    /// The hub's name shows over its cards; without it accessibility still names the row.
+    var titled = true
     var focus: FocusState<String?>.Binding?
     var onOpen: ((MediaCardUi) -> Void)?
     var menu: ((MediaCardUi) -> [ItemMenuEntry])?
@@ -157,7 +166,7 @@ struct HubShelf: View {
 
     var body: some View {
         let viewAll = hub.more || overflows ? onViewAll : nil
-        ShelfRow(title: hub.title, items: hub.items, id: \.id) {
+        ShelfRow(title: hub.title, items: hub.items, id: \.id, titled: titled) {
             HStack(spacing: 16) {
                 #if !os(tvOS)
                 if let totalResults = hub.totalResults {
@@ -195,6 +204,7 @@ struct HubShelf: View {
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .accessibilityElement(children: .contain)
+        .accessibilityLabel(titled ? "" : hub.title)
         .accessibilityIdentifier("hub.\(hub.id)")
     }
 
@@ -278,11 +288,13 @@ final class KeyboardPresence {
 struct LoadingShelf: View {
     var title: String?
     var shape: CardShape_ = .poster
+    /// The heading's line shows, as `ShelfRow`'s.
+    var titled = true
 
     @Environment(\.screenSides) private var sides
 
     var body: some View {
-        ShelfRow(title: title ?? " ", items: Array(0..<12), id: \.self, loading: title != nil) {
+        ShelfRow(title: title ?? " ", items: Array(0..<12), id: \.self, loading: title != nil, titled: titled) {
             EmptyView()
         } content: { _ in
             BlankCard(shape: shape)

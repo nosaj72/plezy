@@ -91,7 +91,7 @@ struct Dimens: Sendable {
         dimens.rowCards = RowCards(
             poster: (rowCards.poster * 0.9).rounded(), square: (rowCards.square * 0.9).rounded(), wide: (rowCards.wide * 0.9).rounded()
         )
-        dimens.sectionSpacing = 8
+        dimens.sectionSpacing = 16
         dimens.headingGap = 16
         dimens.focusRoom = 16
         return dimens

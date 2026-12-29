@@ -116,7 +116,7 @@ struct HomeView: View {
                 } else if state.load == .loading {
                     // Continue Watching's place, as tall as its row: the chips and the shelves under it stay put as it
                     // comes.
-                    LoadingShelf(title: T.shared.discover.continueWatching, shape: state.loadingShape)
+                    LoadingShelf(title: T.shared.discover.continueWatching, shape: state.loadingShape, titled: Self.namesFirstRows)
                         .accessibilityIdentifier("home.continueWatching.loading")
                 }
                 HomeShortcuts(
@@ -163,10 +163,22 @@ struct HomeView: View {
         #endif
     }
 
+    /// Continue Watching and the playlists have their names over them: not on Apple TV, where their cards say what they
+    /// are (a server's name still shows, where several have playlists).
+    private static var namesFirstRows: Bool {
+        #if os(tvOS)
+        false
+        #else
+        true
+        #endif
+    }
+
     private func shelf(_ hub: HubUi, state: HomeUiState, store: HomeStore) -> some View {
         let playlists = state.isPlaylists(hubId: hub.id)
         return HubShelf(
-            hub: hub, focus: $focus,
+            hub: hub,
+            titled: Self.namesFirstRows || hub.serverName != nil || !(playlists || hub.id == state.continueWatching?.id),
+            focus: $focus,
             onOpen: { card in store.open(hubId: hub.id, cardId: card.id) },
             onMenu: playlists ? nil : { card in store.menu(hubId: hub.id, cardId: card.id) },
             onHold: playlists ? { card in store.menu(hubId: hub.id, cardId: card.id) } : nil,
