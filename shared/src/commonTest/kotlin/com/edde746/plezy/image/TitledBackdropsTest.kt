@@ -75,6 +75,21 @@ class TitledBackdropsTest {
     }
 
     @Test
+    fun anImagePickedByHandReplacesTheOneRememberedBefore() = runTest {
+        val data = testData()
+        val (title, path) = TitledBackdrops.PICKED.entries.first { it.key.startsWith("tv/") }
+        backend.externalIds = { ExternalIds(tmdb = title.removePrefix("tv/").toInt()) }
+        val now = Clock.System.now().toEpochMilliseconds()
+        data.deviceSettings.set(AppSettings.titledBackdrops, listOf(RememberedBackdrop("s:show", "https://old", now)))
+        val lookup = lookup(data)
+
+        lookup.want(listOf(episode("show")))
+
+        assertEquals(TitledBackdrops.IMAGE_BASE + path, lookup.state.first { it["s:show"] != null && it["s:show"] != "https://old" }["s:show"])
+        assertEquals(emptyList(), asked, "TMDB isn't asked for it")
+    }
+
+    @Test
     fun withoutATokenNothingIsAsked() = runTest {
         val lookup = lookup(testData(), token = "")
         lookup.want(listOf(episode("show")))

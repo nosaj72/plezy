@@ -40,9 +40,12 @@ data class TmdbConfig(val token: String = "") {
     override fun toString(): String = "TmdbConfig(token=${if (token.isBlank()) "none" else "set"})"
 }
 
-/** What TMDB last said of one title: its horizontal image with the title in it, null when it has none. */
+/**
+ * What TMDB last said of one title: its horizontal image with the title in it, null when it has none. [picks] is the
+ * [TitledBackdrops.PICKS_VERSION] it was looked up under.
+ */
 @Serializable
-data class RememberedBackdrop(val key: String, val url: String? = null, val checkedAt: Long)
+data class RememberedBackdrop(val key: String, val url: String? = null, val checkedAt: Long, val picks: Int = 0)
 
 /**
  * TMDB's horizontal images with the title in them, for Continue Watching's cards ([state]: a title's
@@ -108,7 +111,7 @@ class TitledBackdrops(
                     answer.onSuccess { url ->
                         failedAt.remove(title.key)
                         known.remove(title.key)
-                        known[title.key] = RememberedBackdrop(title.key, url, now.toEpochMilliseconds())
+                        known[title.key] = RememberedBackdrop(title.key, url, now.toEpochMilliseconds(), PICKS_VERSION)
                         changed = true
                     }.onFailure { failedAt[title.key] = now }
                 }
@@ -123,6 +126,7 @@ class TitledBackdrops(
     private fun isDue(key: String, now: Instant): Boolean {
         failedAt[key]?.let { if (now - it < RETRY_AFTER) return false }
         val entry = known[key] ?: return true
+        if (entry.picks != PICKS_VERSION) return true
         return now - Instant.fromEpochMilliseconds(entry.checkedAt) >= if (entry.url == null) RECHECK_MISSING else RECHECK_FOUND
     }
 
@@ -142,6 +146,7 @@ class TitledBackdrops(
 
     private suspend fun find(ids: ExternalIds, movie: Boolean): String? {
         val id = ids.tmdb ?: tmdbId(ids, movie) ?: return null
+        PICKED["${if (movie) "movie" else "tv"}/$id"]?.let { return IMAGE_BASE + it }
         val images = get<Images>("${if (movie) "movie" else "tv"}/$id/images", "include_image_language" to LANGUAGE) ?: return null
         return bestTitled(images.backdrops)?.let { IMAGE_BASE + it.path }
     }
@@ -200,6 +205,15 @@ class TitledBackdrops(
         internal val RETRY_AFTER: Duration = 10.minutes
         internal val RECHECK_FOUND: Duration = 30.days
         internal val RECHECK_MISSING: Duration = 3.days
+
+        /** The images chosen by hand over [bestTitled]'s: TMDB's `movie/<id>` or `tv/<id>` to the image's path. */
+        internal val PICKED: Map<String, String> = mapOf(
+            // RuPaul's Drag Race: a bigger logo.
+            "tv/8514" to "/jBtpq9SKqIxle2XGhby1IDizam7.jpg",
+        )
+
+        /** Raised with every change to [PICKED]: what was remembered under another version is looked up again. */
+        internal const val PICKS_VERSION = 1
         private val json = Json { ignoreUnknownKeys = true }
 
         /** The best rated of [backdrops] in [LANGUAGE] that fills a 16:9 card, the most voted among equals; null for none. */
