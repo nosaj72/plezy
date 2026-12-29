@@ -263,7 +263,7 @@ private extension View {
 extension MediaDetailStore {
     /// Where the detail's menus open: on its show's own screen, so they offer no Go to series to it.
     var menuPlace: MenuPlace {
-        MenuPlace(continueWatching: false, collectionId: nil, seriesId: seriesId(), albumId: nil, artistId: nil)
+        MenuPlace(continueWatching: false, collectionId: nil, seriesId: seriesId(), albumId: nil, artistId: nil, titledImage: false)
     }
 
     /// Opens the menu of the episode row `episodeId` (`MediaDetailStore.episodeItem`), offline too.

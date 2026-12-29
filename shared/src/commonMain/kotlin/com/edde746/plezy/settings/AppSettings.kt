@@ -6,6 +6,7 @@ import com.edde746.plezy.data.settings.DeviceSetting
 import com.edde746.plezy.data.settings.DeviceSettingsRepository
 import com.edde746.plezy.data.settings.DolbyVisionConversion
 import com.edde746.plezy.data.settings.SkipMode
+import com.edde746.plezy.image.BackdropPick
 import com.edde746.plezy.image.RememberedBackdrop
 import com.edde746.plezy.lang.LanguageTags
 import com.edde746.plezy.model.EpisodePosterMode
@@ -447,6 +448,9 @@ object AppSettings {
 
     /** TMDB's horizontal images with the title in them, as last looked up (`TitledBackdrops`). */
     val titledBackdrops = setting("titled_backdrops", emptyList(), ListSerializer(RememberedBackdrop.serializer()), SettingPolicy.NONE)
+
+    /** The Continue Watching images chosen by hand (`BackdropPicks`), which the person's Apple TVs share. */
+    val backdropPicks = setting("backdrop_picks", emptyList(), ListSerializer(BackdropPick.serializer()), SettingPolicy.NONE)
 
     // ---- Runtime state, identity -------------------------------------------------------------------------------------
 

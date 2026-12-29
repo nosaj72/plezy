@@ -32,6 +32,8 @@ import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.AccountRef
 import com.edde746.plezy.model.ServerId
+import com.edde746.plezy.image.BackdropPickerStore
+import com.edde746.plezy.image.BackdropPicks
 import com.edde746.plezy.image.BuildTmdbConfig
 import com.edde746.plezy.image.TitledBackdrops
 import com.edde746.plezy.model.isContinueWatchingHub
@@ -657,6 +659,7 @@ class AppSession(
     private suspend fun leaveProfile() {
         playbacks.stop()
         navigator.remove(Route.Player)
+        closeBackdropPicker()
         val sheet = ratingSheet.value?.store
         closeRatingSheet()
         sheet?.awaitSaves()
@@ -1157,9 +1160,13 @@ class AppSession(
         )
     }.stateIn(scope, SharingStarted.Eagerly, CardOptions())
 
+    /** The Continue Watching images chosen by hand, on all the person's Apple TVs. */
+    private val backdropPicks =
+        BackdropPicks(graph.data.deviceSettings, platform.sharedValues, { graph.clock.now().toEpochMilliseconds() }, scope)
+
     /** TMDB's horizontal images with the title in them, for Home's Continue Watching and its View all. */
     private val titledBackdrops =
-        TitledBackdrops(graph.http, BuildTmdbConfig.config, servers.store::client, graph.data.deviceSettings, graph.clock, scope)
+        TitledBackdrops(graph.http, BuildTmdbConfig.config, servers.store::client, graph.data.deviceSettings, backdropPicks, graph.clock, scope)
 
     /** [cardOptions] with the [titledBackdrops] found so far. */
     private val homeCardOptions: StateFlow<CardOptions> =
@@ -1236,7 +1243,7 @@ class AppSession(
             scope = scope,
             providers = listOf(MusicMenuEntries { musicScreens }) + downloads?.let { downloads ->
                 listOf(MenuSlot.DOWNLOADS, MenuSlot.LIST_DOWNLOADS).map { DownloadMenuEntries(downloads.controller, downloads.detail, servers.manager::client, it) }
-            }.orEmpty() + trackerMenuEntries() + MetadataMenuEntries { metadata },
+            }.orEmpty() + trackerMenuEntries() + MetadataMenuEntries { metadata } + backdropMenuEntries(),
             playAudioPlaylist = { playlist, shuffle, startIndex ->
                 val client = ServerId.tryParse(playlist.serverId)?.let(servers.manager::client)
                     ?: error("No client for ${playlist.serverId}")
@@ -1312,6 +1319,27 @@ class AppSession(
                     catalog.watchlistCandidates.cachedWatchlistCandidatesFor(route.serverId, route.itemId)?.isEmpty() != true,
             )
         }, DetailWatchlistStore::release)
+    }
+
+    private val mutableBackdropPicker = MutableStateFlow<BackdropPickerStore?>(null)
+
+    /** The images Choose Image offers, which the Apple TV app draws over Home until [closeBackdropPicker]; or null. */
+    val backdropPicker: StateFlow<BackdropPickerStore?> = mutableBackdropPicker.asStateFlow()
+
+    fun closeBackdropPicker() {
+        mutableBackdropPicker.value?.release()
+        mutableBackdropPicker.value = null
+    }
+
+    /** Choose Image, where the device shares its picks (Apple TV, whose app draws the picker) and TMDB can be asked. */
+    private fun backdropMenuEntries(): List<MenuEntryProvider> {
+        if (platform.sharedValues == null || BuildTmdbConfig.config.token.isBlank()) return emptyList()
+        return listOf(
+            BackdropMenuEntries { item ->
+                closeBackdropPicker()
+                mutableBackdropPicker.value = BackdropPickerStore(item, titledBackdrops, backdropPicks, ::closeBackdropPicker, scope)
+            },
+        )
     }
 
     /** The trackers' entries in the item menus: Rate, and the watchlist through the profile's catalog sources. */

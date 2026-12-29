@@ -710,6 +710,7 @@ extension MenuIcon {
         case .arrowUp: "arrow.up"
         case .arrowDown: "arrow.down"
         case .favorite: "heart"
+        case .image: "photo"
         }
     }
 }

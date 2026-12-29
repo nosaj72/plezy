@@ -213,7 +213,7 @@ class HomeStore(
             return navigator.navigate(playlistRoute(server, playlist.id, playlist.playlistType))
         }
         val item = item(cardId) ?: return
-        actions.menu.open(item, MenuPlace(continueWatching = hubId == CONTINUE_WATCHING_ID))
+        actions.menu.open(item, (hubId == CONTINUE_WATCHING_ID).let { MenuPlace(continueWatching = it, titledImage = it) })
     }
 
     /** Opens the library [globalKey] in Libraries, as the sidebar's row of it does. */

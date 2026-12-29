@@ -30,7 +30,8 @@ sealed interface MenuTarget {
 /**
  * Where a menu opens, which changes what it offers: [continueWatching] a Continue Watching card; [collectionId] a card
  * inside that collection; [seriesId] a card on that show's own detail screen (no Go to series to it); [albumId] /
- * [artistId] a card on that album's or artist's screen (no Go to album / artist to it).
+ * [artistId] a card on that album's or artist's screen (no Go to album / artist to it); [titledImage] a card that shows
+ * its title's titled image (`TitledBackdrops`: Home's Continue Watching), which can be chosen there.
  */
 data class MenuPlace(
     val continueWatching: Boolean = false,
@@ -38,13 +39,14 @@ data class MenuPlace(
     val seriesId: String? = null,
     val albumId: String? = null,
     val artistId: String? = null,
+    val titledImage: Boolean = false,
 )
 
 /** A menu entry's icon; each UI draws its own glyph for it. */
 enum class MenuIcon {
     PLAY, TRAILER, SHUFFLE, REPLAY, WATCHED, UNWATCHED, CLOSE, INFO, STAR, EDIT, LABEL, SEARCH, LINK_OFF, REMOVE, TV, LINK,
     VIDEO_FILE, OPEN_IN_NEW, DOWNLOAD, SYNC, SYNC_DISABLED, DELETE, DELETE_FOREVER, BOOKMARK_ADD, BOOKMARK_REMOVE, ADD,
-    PLAYLIST, COLLECTION, SMART_PLAYLIST, PLAY_NEXT, QUEUE, INSTANT_MIX, ALBUM, ARTIST, ERROR, TIMER, ARROW_UP, ARROW_DOWN, FAVORITE,
+    PLAYLIST, COLLECTION, SMART_PLAYLIST, PLAY_NEXT, QUEUE, INSTANT_MIX, ALBUM, ARTIST, ERROR, TIMER, ARROW_UP, ARROW_DOWN, FAVORITE, IMAGE,
 }
 
 /**
@@ -84,9 +86,9 @@ data class ItemMenu(val title: String, val entries: List<MenuEntry>, val opening
 /**
  * Where a [MenuEntryProvider]'s entries go in an item's menu, in menu order: music actions first; Rate after Mark as
  * Watched and the watchlist after Rate; downloads before Add to…; metadata edits (Edit, Quick Tag, Match) after the file
- * entries. A playlist's or collection's download entries go in [LIST_DOWNLOADS], between Shuffle and Delete.
+ * entries; the card's image after View details. A playlist's or collection's download entries go in [LIST_DOWNLOADS], between Shuffle and Delete.
  */
-enum class MenuSlot { MUSIC, RATE, METADATA, DOWNLOADS, WATCHLIST, LIST_DOWNLOADS }
+enum class MenuSlot { MUSIC, RATE, METADATA, DOWNLOADS, WATCHLIST, LIST_DOWNLOADS, IMAGE }
 
 /**
  * Entries another feature adds to the menus (downloads, the watchlist, music, ratings, metadata edits): [entries] for a
@@ -188,7 +190,7 @@ private val musicRowEntries = mapOf(RowAction.PLAY to "music_play", RowAction.IN
 /**
  * A single item's entries, in order and in these groups: [provided] music actions; Play from beginning, Mark as
  * Watched / Unwatched (Played / Unplayed for music), Rate, watchlist, Remove from Continue Watching; Go to series, View
- * details, Shuffle Play, Play trailer (only with [trailer]: the detail screen passes it); downloads, Add to… (a submenu
+ * details, Choose Image, Shuffle Play, Play trailer (only with [trailer]: the detail screen passes it); downloads, Add to… (a submenu
  * of Playlist and Collection where both may be added to), Remove from collection; Play Version (a submenu of the
  * versions and qualities where the item's versions are known: [playVersionChoices]), Play in External Player, File
  * Info, Show link; metadata edits; Delete from server. The entries of the buttons in [onRow] are left out: the detail's
@@ -240,6 +242,7 @@ internal fun itemMenuEntries(
             add(MenuEntry(SERIES, menu.goToSeries, MenuIcon.TV))
         }
         if (place.continueWatching && video) add(MenuEntry(DETAILS, menu.viewDetails, MenuIcon.INFO))
+        addAll(provided[MenuSlot.IMAGE].orEmpty())
         if ((kind == MediaKind.SHOW || kind == MediaKind.SEASON) && RowAction.SHUFFLE !in onRow) add(MenuEntry(SHUFFLE_PLAY, menu.shufflePlay, MenuIcon.SHUFFLE))
         if (trailer && RowAction.TRAILER !in onRow) add(MenuEntry(PLAY_TRAILER, T.tooltips.playTrailer, MenuIcon.TRAILER))
     }

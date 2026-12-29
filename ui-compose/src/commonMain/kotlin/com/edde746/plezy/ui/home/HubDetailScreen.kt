@@ -97,7 +97,7 @@ fun HubDetailScreen(app: AppSession, route: Route.HubDetail, modifier: Modifier 
                     // The library's view mode: its list, else its grid.
                     list = appearance.viewMode == ViewMode.LIST,
                     cardModifier = { _, card -> cardFocus(card) },
-                    onLongClick = { card -> store.item(card.id)?.let { app.mediaActions.menu.open(it, MenuPlace(continueWatching = playDirectly)) } },
+                    onLongClick = { card -> store.item(card.id)?.let { app.mediaActions.menu.open(it, MenuPlace(continueWatching = playDirectly, titledImage = playDirectly)) } },
                     onNearEnd = store::nearEnd,
                     loadingMore = state.pageLoading,
                     moreError = T.errors.unableToLoad(state.title).takeIf { state.pageFailed },

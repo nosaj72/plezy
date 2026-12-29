@@ -9,6 +9,8 @@ import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.net.PlezyHttpClient
 import com.edde746.plezy.settings.AppSettings
+import com.edde746.plezy.settings.SharedValues
+import com.edde746.plezy.strings.T
 import io.ktor.client.engine.config
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -30,7 +32,7 @@ class TitledBackdropsTest {
     private val answers = mutableMapOf<String, String>()
     private val backend = FakeMediaBackend("s")
 
-    private fun TestScope.lookup(data: LocalData, token: String = "TOKEN"): TitledBackdrops {
+    private fun TestScope.lookup(data: LocalData, token: String = "TOKEN", picks: BackdropPicks = picks(data)): TitledBackdrops {
         val http = PlezyHttpClient.create(
             "test",
             MockEngine.config {
@@ -41,8 +43,11 @@ class TitledBackdropsTest {
                 }
             },
         )
-        return TitledBackdrops(http, TmdbConfig(token), { backend }, data.deviceSettings, Clock.System, backgroundScope)
+        return TitledBackdrops(http, TmdbConfig(token), { backend }, data.deviceSettings, picks, Clock.System, backgroundScope)
     }
+
+    private fun TestScope.picks(data: LocalData, cloud: SharedValues? = null) =
+        BackdropPicks(data.deviceSettings, cloud, { Clock.System.now().toEpochMilliseconds() }, backgroundScope)
 
     private fun episode(show: String): MediaItem = testMediaItem("e-$show", MediaKind.EPISODE, "s", grandparentId = show)
 
@@ -90,6 +95,49 @@ class TitledBackdropsTest {
     }
 
     @Test
+    fun anImageChosenInThePickerShowsUntilTheAutomaticOneIsChosenAgain() = runTest {
+        val data = testData()
+        backend.externalIds = { ExternalIds(tmdb = 7) }
+        answers["/3/tv/7/images"] = images("/best.jpg", "/other.jpg")
+        val picks = picks(data)
+        val lookup = lookup(data, picks = picks)
+        lookup.want(listOf(episode("show")))
+        lookup.state.first { it.isNotEmpty() }
+
+        var closed = 0
+        suspend fun open() = BackdropPickerStore(episode("show"), lookup, picks, { closed++ }, backgroundScope)
+            .also { store -> store.state.first { !it.loading } }
+
+        val first = open()
+        assertEquals(listOf(true, false), first.state.value.tiles.map { it.selected })
+        assertEquals(listOf(T.mediaMenu.automaticImage, null), first.state.value.tiles.map { it.caption })
+        first.select(1)
+        assertEquals(1, closed)
+        lookup.state.first { it["s:show"] == TitledBackdrops.IMAGE_BASE + "/other.jpg" }
+
+        // The next launch shows it too.
+        assertEquals(TitledBackdrops.IMAGE_BASE + "/other.jpg", lookup(data).state.first { it.isNotEmpty() && !it.containsValue(TitledBackdrops.IMAGE_BASE + "/best.jpg") }["s:show"])
+
+        val second = open()
+        assertEquals(listOf(false, true), second.state.value.tiles.map { it.selected })
+        second.select(0)
+        lookup.state.first { it["s:show"] == TitledBackdrops.IMAGE_BASE + "/best.jpg" }
+    }
+
+    @Test
+    fun thePickerSaysWhenItCantLoadAndTriesAgain() = runTest {
+        val data = testData()
+        backend.externalIds = { ExternalIds(tmdb = 7) }
+        answers["/3/tv/7/images"] = "not json"
+        val picks = picks(data)
+        val store = BackdropPickerStore(episode("show"), lookup(data, picks = picks), picks, {}, backgroundScope)
+        assertEquals(T.mediaMenu.imagesFailed, store.state.first { !it.loading }.error)
+        answers["/3/tv/7/images"] = images("/best.jpg")
+        store.retry()
+        assertEquals(1, store.state.first { !it.loading }.tiles.size)
+    }
+
+    @Test
     fun withoutATokenNothingIsAsked() = runTest {
         val lookup = lookup(testData(), token = "")
         lookup.want(listOf(episode("show")))
@@ -102,13 +150,12 @@ class TitledBackdropsTest {
     fun theBestRatedEnglishImageThatFillsTheCardIsTaken() {
         fun image(path: String, language: String?, rating: Double, width: Int = 3840, height: Int = 2160) =
             TitledBackdrops.Backdrop(path, language, width, height, rating)
-        val best = TitledBackdrops.bestTitled(
+        val best = TitledBackdrops.titled(
             listOf(
                 image("/plain", null, 9.0), image("/german", "de", 8.0), image("/small", "en", 7.0, 640, 360),
                 image("/square", "en", 6.0, 2000, 2000), image("/good", "en", 5.0), image("/worse", "en", 1.0),
             ),
         )
-        assertEquals("/good", best?.path)
-        assertNull(TitledBackdrops.bestTitled(emptyList()))
+        assertEquals(listOf("/good", "/worse"), best.map { it.path })
     }
 }

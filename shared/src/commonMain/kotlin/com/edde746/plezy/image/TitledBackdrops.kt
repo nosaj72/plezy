@@ -41,24 +41,32 @@ data class TmdbConfig(val token: String = "") {
 }
 
 /**
- * What TMDB last said of one title: its horizontal image with the title in it, null when it has none. [picks] is the
+ * What TMDB last said of one title: its horizontal image with the title in it, null when it has none, and its [title]
+ * there (`movie/<id>` or `tv/<id>`, null when TMDB doesn't know it), which a [BackdropPick] is for. [picks] is the
  * [TitledBackdrops.PICKS_VERSION] it was looked up under.
  */
 @Serializable
-data class RememberedBackdrop(val key: String, val url: String? = null, val checkedAt: Long, val picks: Int = 0)
+data class RememberedBackdrop(
+    val key: String,
+    val url: String? = null,
+    val checkedAt: Long,
+    val picks: Int = 0,
+    val title: String? = null,
+)
 
 /**
  * TMDB's horizontal images with the title in them, for Continue Watching's cards ([state]: a title's
  * [titledBackdropKey] to the image's URL). [want] looks up the titles it doesn't know: their ids from their server
  * ([MediaBackend.fetchExternalIds]), then TMDB's English backdrops, which are the ones with words on them. The answers
  * are kept across launches ([AppSettings.titledBackdrops]), so the cards show them from the first frame. A lookup that
- * fails is tried again after [RETRY_AFTER]. Without a token ([TmdbConfig]) there are none. Main thread only.
+ * fails is tried again after [RETRY_AFTER]. An image chosen by hand ([picks]) takes the place of TMDB's best. Without a token ([TmdbConfig]) there are none. Main thread only.
  */
 class TitledBackdrops(
     private val http: HttpClient,
     private val config: TmdbConfig,
     private val clients: (ServerId) -> MediaBackend?,
     private val settings: DeviceSettingsRepository,
+    private val picks: BackdropPicks,
     private val clock: Clock,
     scope: CoroutineScope,
 ) {
@@ -73,7 +81,8 @@ class TitledBackdrops(
         if (config.token.isNotBlank()) {
             scope.launch {
                 settings.value(AppSettings.titledBackdrops).forEach { known[it.key] = it }
-                publish()
+                // Each pick made here or arriving from another device shows at once.
+                launch { picks.state.collect { publish() } }
                 for (items in wanted) lookUp(items)
             }
         }
@@ -108,10 +117,10 @@ class TitledBackdrops(
                 coroutineScope {
                     batch.map { title -> async { title to answer(ids[title.itemId], title.movie) } }.awaitAll()
                 }.forEach { (title, answer) ->
-                    answer.onSuccess { url ->
+                    answer.onSuccess { found ->
                         failedAt.remove(title.key)
                         known.remove(title.key)
-                        known[title.key] = RememberedBackdrop(title.key, url, now.toEpochMilliseconds(), PICKS_VERSION)
+                        known[title.key] = RememberedBackdrop(title.key, found.url, now.toEpochMilliseconds(), PICKS_VERSION, found.title)
                         changed = true
                     }.onFailure { failedAt[title.key] = now }
                 }
@@ -131,11 +140,33 @@ class TitledBackdrops(
     }
 
     private fun publish() {
-        mutableState.value = known.values.mapNotNull { entry -> entry.url?.let { entry.key to it } }.toMap()
+        val picked = picks.state.value
+        mutableState.value = known.values.mapNotNull { entry ->
+            val url = entry.title?.let { picked[it]?.path }?.let { IMAGE_BASE + it } ?: entry.url
+            url?.let { entry.key to it }
+        }.toMap()
     }
 
-    /** The titled image of the title with [ids], null when TMDB has none; a failure when that couldn't be told. */
-    private suspend fun answer(ids: ExternalIds?, movie: Boolean): Result<String?> = try {
+    /** What a title's picker offers: the [paths] of its images, the [automatic] one first; [title] as [BackdropPick]'s. */
+    internal class Choices(val title: String, val automatic: String?, val paths: List<String>)
+
+    /** The images to choose from for [item]'s movie or show; null when TMDB doesn't know it. Throws when it can't be told. */
+    internal suspend fun choices(item: MediaItem): Choices? {
+        val id = item.titleId ?: return null
+        val movie = item.kind == MediaKind.MOVIE
+        val title = known[item.titledBackdropKey]?.title ?: run {
+            val client = checkNotNull(ServerId.tryParse(item.serverId)?.let(clients)) { "The item's server isn't connected" }
+            title(checkNotNull(client.fetchExternalIds(listOf(id))[id]) { "No external ids" }, movie)
+        } ?: return null
+        val images = titled(backdrops(title)).map { it.path }
+        val automatic = PICKED[title] ?: images.firstOrNull()
+        return Choices(title, automatic, (listOfNotNull(automatic) + images).distinct())
+    }
+
+    private class FoundImage(val title: String?, val url: String?)
+
+    /** The titled image of the title with [ids], without one when TMDB has none; a failure when that couldn't be told. */
+    private suspend fun answer(ids: ExternalIds?, movie: Boolean): Result<FoundImage> = try {
         if (ids == null) Result.failure(IllegalStateException("no ids")) else Result.success(find(ids, movie))
     } catch (e: CancellationException) {
         throw e
@@ -144,12 +175,18 @@ class TitledBackdrops(
         Result.failure(e)
     }
 
-    private suspend fun find(ids: ExternalIds, movie: Boolean): String? {
-        val id = ids.tmdb ?: tmdbId(ids, movie) ?: return null
-        PICKED["${if (movie) "movie" else "tv"}/$id"]?.let { return IMAGE_BASE + it }
-        val images = get<Images>("${if (movie) "movie" else "tv"}/$id/images", "include_image_language" to LANGUAGE) ?: return null
-        return bestTitled(images.backdrops)?.let { IMAGE_BASE + it.path }
+    private suspend fun find(ids: ExternalIds, movie: Boolean): FoundImage {
+        val title = title(ids, movie) ?: return FoundImage(null, null)
+        val path = PICKED[title] ?: titled(backdrops(title)).firstOrNull()?.path
+        return FoundImage(title, path?.let { IMAGE_BASE + it })
     }
+
+    /** TMDB's `movie/<id>` or `tv/<id>` of the title with [ids]; null when it doesn't know it. */
+    private suspend fun title(ids: ExternalIds, movie: Boolean): String? =
+        (ids.tmdb ?: tmdbId(ids, movie))?.let { "${if (movie) "movie" else "tv"}/$it" }
+
+    private suspend fun backdrops(title: String): List<Backdrop> =
+        get<Images>("$title/images", "include_image_language" to LANGUAGE)?.backdrops.orEmpty()
 
     private suspend fun tmdbId(ids: ExternalIds, movie: Boolean): Int? {
         val (id, source) = ids.imdb?.let { it to "imdb_id" } ?: ids.tvdb?.let { it.toString() to "tvdb_id" } ?: return null
@@ -197,6 +234,9 @@ class TitledBackdrops(
 
         /** 1280 pixels wide: more than a card takes on a 4K TV. */
         internal const val IMAGE_BASE = "https://image.tmdb.org/t/p/w1280"
+
+        /** 780 pixels wide, for the picker's grid. */
+        internal const val TILE_BASE = "https://image.tmdb.org/t/p/w780"
         private const val LANGUAGE = "en"
         private const val CONCURRENT = 4
         private const val LIMIT = 500
@@ -206,20 +246,20 @@ class TitledBackdrops(
         internal val RECHECK_FOUND: Duration = 30.days
         internal val RECHECK_MISSING: Duration = 3.days
 
-        /** The images chosen by hand over [bestTitled]'s: TMDB's `movie/<id>` or `tv/<id>` to the image's path. */
+        /** The images chosen by hand over the best rated ([titled]): TMDB's `movie/<id>` or `tv/<id>` to the image's path. */
         internal val PICKED: Map<String, String> = mapOf(
             // RuPaul's Drag Race: a bigger logo.
             "tv/8514" to "/jBtpq9SKqIxle2XGhby1IDizam7.jpg",
         )
 
-        /** Raised with every change to [PICKED]: what was remembered under another version is looked up again. */
-        internal const val PICKS_VERSION = 1
+        /** Raised with every change to [PICKED] or to what [RememberedBackdrop] keeps: what was remembered under another version is looked up again. */
+        internal const val PICKS_VERSION = 2
         private val json = Json { ignoreUnknownKeys = true }
 
-        /** The best rated of [backdrops] in [LANGUAGE] that fills a 16:9 card, the most voted among equals; null for none. */
-        internal fun bestTitled(backdrops: List<Backdrop>): Backdrop? = backdrops
+        /** Those of [backdrops] in [LANGUAGE] that fill a 16:9 card, the best rated first, the most voted among equals. */
+        internal fun titled(backdrops: List<Backdrop>): List<Backdrop> = backdrops
             .filter { it.language == LANGUAGE && it.width >= 1280 && it.height > 0 && it.width.toDouble() / it.height in 1.7..1.85 }
-            .maxWithOrNull(compareBy({ it.rating }, { it.votes }))
+            .sortedWith(compareByDescending<Backdrop> { it.rating }.thenByDescending { it.votes })
     }
 }
 

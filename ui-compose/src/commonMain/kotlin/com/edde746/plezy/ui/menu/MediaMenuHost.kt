@@ -96,6 +96,7 @@ import dev.edde746.focus.remoteLeavesField
 import com.edde746.plezy.ui.icons.PlezyIcons
 import com.edde746.plezy.ui.icons.watchedIcon
 import com.edde746.plezy.ui.probe.layoutProbe
+import com.edde746.plezy.ui.settings.SettingSymbols
 import com.edde746.plezy.ui.theme.PlezyColors
 import com.edde746.plezy.ui.trackers.WatchlistSheet
 import kotlin.math.roundToInt
@@ -496,4 +497,5 @@ val MenuIcon.vector: ImageVector
         MenuIcon.ARROW_UP -> PlezyIcons.ArrowUpward
         MenuIcon.ARROW_DOWN -> PlezyIcons.ArrowDownward
         MenuIcon.FAVORITE -> PlezyIcons.FavoriteBorder
+        MenuIcon.IMAGE -> SettingSymbols.Image
     }
