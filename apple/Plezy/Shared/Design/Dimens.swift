@@ -82,6 +82,25 @@ struct Dimens: Sendable {
         return dimens
     }
 
+    #if os(tvOS)
+    /// Home's on Apple TV: the rows' cards nine tenths of the page's and less space around and between the rows, so
+    /// Continue Watching, the libraries' tiles and the playlists with their names all show whole as Home opens. The
+    /// room a card lifts into stays: about a twentieth of its height at each side (`PosterCard.focusGrowth`).
+    var home: Dimens {
+        var dimens = self
+        dimens.rowCards = RowCards(
+            poster: (rowCards.poster * 0.9).rounded(), square: (rowCards.square * 0.9).rounded(), wide: (rowCards.wide * 0.9).rounded()
+        )
+        dimens.sectionSpacing = 8
+        dimens.headingGap = 16
+        dimens.focusRoom = 16
+        return dimens
+    }
+    #else
+    /// Home's: the page's own.
+    var home: Dimens { self }
+    #endif
+
     /// A grid of `shape` cards across `width` points of content: as many columns of about `posterWidth` (a square card
     /// 1.2 times, an episode thumbnail 1.9 times) as fit, the
     /// library density (1–5, 3 the width itself) scaling that minimum from 0.7 to 1.3 of it; on TV and the Mac as

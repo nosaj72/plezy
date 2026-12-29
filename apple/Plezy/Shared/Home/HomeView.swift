@@ -108,7 +108,8 @@ struct HomeView: View {
     }
 
     private func page(state: HomeUiState, store: HomeStore) -> some View {
-        ScrollView(.vertical) {
+        let dimens = dimens.home
+        return ScrollView(.vertical) {
             LazyVStack(alignment: .leading, spacing: dimens.sectionSpacing) {
                 if let continueWatching = state.continueWatching {
                     shelf(continueWatching, state: state, store: store)
@@ -150,6 +151,7 @@ struct HomeView: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home.rail")
         }
+        .environment(\.dimens, dimens)
         .scrollIndicators(.hidden)
         .scrollMemory(ScrollMemory.of(store))
         #if os(iOS)
