@@ -27,6 +27,19 @@ class DeepLinkTest {
     }
 
     @Test
+    fun readsAPlaylistOnAServer() {
+        val link = assertIs<DeepLink.Play>(DeepLink.parse("plezy://play?server=abc123&playlist=307576&mode=shuffle"))
+        assertEquals(PlayTarget.Playlist(ServerId("abc123"), "307576"), link.target)
+        assertEquals(PlayMode.SHUFFLE, link.mode)
+        assertEquals("plezy://play?server=abc123&playlist=307576&mode=shuffle", link.toUrl())
+        assertEquals(PlayMode.NEXT, assertIs<DeepLink.Play>(DeepLink.parse("plezy://play?server=s&playlist=1")).mode)
+        // No server, two targets, or an id that could reach another server path.
+        for (query in listOf("playlist=1", "server=s&id=1&playlist=2", "server=s&playlist=1%2F..%2F2", "server=s&playlist=..")) {
+            assertNull(DeepLink.parse("plezy://play?$query"), query)
+        }
+    }
+
+    @Test
     fun readsTheLauncherShelfContentId() {
         val link = assertIs<DeepLink.Play>(DeepLink.parse("plezy://play?content_id=plezy_abc123_42"))
         assertEquals(PlayTarget.Item(ServerId("abc123"), "42"), link.target)

@@ -225,6 +225,7 @@ Links start Plezy from outside the app. Any link may add `profile=<profile>`: a 
 |---|---|
 | `plezy://open` | Opens Plezy |
 | `plezy://play?server=<server>&id=<item>` | Plays one item on one server, any backend |
+| `plezy://play?server=<server>&playlist=<playlist>` | Plays a video playlist on one server, in order; `mode=shuffle` shuffles it |
 | `plezy://play?type=movie\|show&tmdb=<n>` | Plays a title from whichever server has it. Use `tmdb`, `tvdb`, `imdb=tt<n>`, or `plex=<hash>` (the Plex GUID without `plex://movie/`) |
 | `plezy://live?channel=<channel>` | Tunes a Live TV channel by key, number, or call sign. Optional `server=<server>` and `start=beginning\|live` |
 

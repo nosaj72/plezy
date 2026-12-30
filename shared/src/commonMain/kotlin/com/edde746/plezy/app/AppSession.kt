@@ -1739,6 +1739,8 @@ class AppSession(
                 // The queue reports its own failures, as a shuffle from the show's page does.
                 is PlayLinkResolution.Shuffle ->
                     coroutineScope { playQueues.launchShuffledShow(resolution.item, this).await() }.message?.let(links::report)
+                is PlayLinkResolution.Playlist ->
+                    coroutineScope { playQueues.launchPlaylist(resolution.playlist, resolution.shuffle, scope = this).await() }.message?.let(links::report)
             }
             // Replaces whatever plays, as tuning from the guide does.
             is DeepLink.Live -> when (val result = link.channelLink.resolve(servers.store, isOffline = offline)) {

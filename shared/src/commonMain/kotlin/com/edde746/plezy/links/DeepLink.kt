@@ -19,6 +19,7 @@ import com.edde746.plezy.profiles.Profile
  * plezy://open
  * plezy://play?server=<serverId>&id=<itemId>[&mode=next|shuffle]
  * plezy://play?type=movie|show&tmdb=<n>|tvdb=<n>|imdb=tt<n>|plex=<hash>[&mode=next|shuffle]
+ * plezy://play?server=<serverId>&playlist=<playlistId>[&mode=next|shuffle]
  * plezy://play?content_id=plezy_<serverId>_<itemId>      (launcher shelf rows)
  * plezy://live?channel=<channel>[&server=<serverId>][&start=beginning|live]
  * plezy://external-player/<result>/<session>?...           (external player return links)
@@ -43,8 +44,8 @@ sealed interface DeepLink {
     }
 
     /**
-     * `plezy://play`: play one title. [mode] is used when the target is a show or season; movies and episodes ignore
-     * it.
+     * `plezy://play`: play one title or a playlist. [mode] is used when the target is a show, season or playlist;
+     * movies and episodes ignore it.
      */
     data class Play(val target: PlayTarget, val mode: PlayMode = PlayMode.NEXT, override val profile: String? = null) : DeepLink {
         override fun toUrl(): String = url(
@@ -138,6 +139,12 @@ sealed interface DeepLink {
             }
             val server = param("server")
             val id = param("id")
+            val playlist = param("playlist")
+            if (playlist != null) {
+                // One target per link; the id is per server and goes into its request paths, as an item's does.
+                if (server == null || id != null || !isWellFormedItemId(playlist)) return null
+                return PlayTarget.Playlist(ServerId(server), playlist)
+            }
             if (server != null || id != null) {
                 // Item ids are per server, so an id means nothing without its server. Its shape is checked here, as it
                 // goes into the server's request paths.
@@ -186,12 +193,12 @@ sealed interface DeepLink {
     }
 }
 
-/** How a link to a show or season picks what to play. */
+/** How a link to a show, season or playlist picks what to play. */
 enum class PlayMode {
-    /** The episode the viewer is on: the On Deck/Next Up episode, otherwise the first episode. */
+    /** The episode the viewer is on: the On Deck/Next Up episode, otherwise the first episode. A playlist in its order. */
     NEXT,
 
-    /** Every episode of the show in random order. */
+    /** Every episode of the show, or every entry of the playlist, in random order. */
     SHUFFLE,
 }
 
@@ -202,6 +209,11 @@ sealed interface PlayTarget {
     /** One item on one server, of any backend. */
     data class Item(val serverId: ServerId, val itemId: String) : PlayTarget {
         override fun params(): List<Pair<String, String>> = listOf("server" to serverId.value, "id" to itemId)
+    }
+
+    /** One video playlist on one server, of any backend: its first entry on, or shuffled. */
+    data class Playlist(val serverId: ServerId, val playlistId: String) : PlayTarget {
+        override fun params(): List<Pair<String, String>> = listOf("server" to serverId.value, "playlist" to playlistId)
     }
 
     /**

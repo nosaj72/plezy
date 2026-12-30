@@ -70,14 +70,14 @@ class PlayQueueLauncher(
     /**
      * Plays a playlist, shuffled or in order; [startIndex] starts an in-order launch at that entry instead of the first.
      * Plex selects a start by its item key, which can't tell a repeated entry from its first copy, so the queue starts
-     * at the top and the entry is reached by its position.
+     * at the top and the entry is reached by its position. Cancelling [scope] stops the launch.
      */
-    fun launchPlaylist(playlist: MediaPlaylist, shuffle: Boolean, startIndex: Int? = null): PlayQueueLaunch {
+    fun launchPlaylist(playlist: MediaPlaylist, shuffle: Boolean, startIndex: Int? = null, scope: CoroutineScope = this.scope): PlayQueueLaunch {
         val title = titleFor(shuffle)
         if (playlist.backend.usesMediaBrowserApi) {
-            return launchLocal(title, playlist.serverId, playlist.id) { it.buildPlaylistQueue(playlist, shuffle, startIndex) }
+            return launchLocal(title, playlist.serverId, playlist.id, scope) { it.buildPlaylistQueue(playlist, shuffle, startIndex) }
         }
-        return launchPlex(title, playlist.serverId) { client ->
+        return launchPlex(title, playlist.serverId, scope) { client ->
             val created = client.refetchIfEmpty(client.createPlayQueue(playlistId = playlist.id.toInt(), type = VIDEO, shuffle = shuffle.flag), null, null)
             if (shuffle || startIndex == null || startIndex <= 0 || created.items.isNullOrEmpty()) return@launchPlex publishAndPlay(client, created, playlist.id, shuffle, null, null)
             // Walks the entries after the first up to the start, reading on from the last one returned: a long queue

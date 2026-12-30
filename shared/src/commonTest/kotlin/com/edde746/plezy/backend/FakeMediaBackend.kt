@@ -245,7 +245,8 @@ open class FakeMediaBackend(
         calls += "fetchPlaylistsPage"
         return playlistsPage(playlistType, start ?: 0, size)
     }
-    override suspend fun fetchPlaylistMetadata(id: String): MediaPlaylist? = throw NotScripted("fetchPlaylistMetadata")
+    var playlistMetadata: suspend (id: String) -> MediaPlaylist? = { throw NotScripted("fetchPlaylistMetadata") }
+    override suspend fun fetchPlaylistMetadata(id: String): MediaPlaylist? = playlistMetadata(id)
     override suspend fun fetchPlaylistPage(id: String, start: Int?, size: Int?): LibraryPage<MediaItem> = throw NotScripted("fetchPlaylistPage")
     override suspend fun createPlaylist(title: String, items: List<MediaItem>): MediaPlaylist? = throw NotScripted("createPlaylist")
     override suspend fun addToPlaylist(playlistId: String, items: List<MediaItem>): Boolean = throw NotScripted("addToPlaylist")

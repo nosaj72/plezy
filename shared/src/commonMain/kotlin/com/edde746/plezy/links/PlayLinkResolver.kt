@@ -4,6 +4,7 @@ import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
+import com.edde746.plezy.model.MediaPlaylist
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.compareEpisodesSpecialsLast
 import com.edde746.plezy.model.firstUnwatchedEpisode
@@ -26,6 +27,9 @@ sealed interface PlayLinkResolution {
     /** Play the show or season [item] as a shuffled queue. */
     data class Shuffle(val item: MediaItem) : PlayLinkResolution
 
+    /** Play [playlist] in its order, or [shuffle]d. */
+    data class Playlist(val playlist: MediaPlaylist, val shuffle: Boolean) : PlayLinkResolution
+
     data class Failure(val reason: PlayLinkFailure) : PlayLinkResolution
 }
 
@@ -36,7 +40,7 @@ enum class PlayLinkFailure {
     /** No reachable server has the title. */
     NOT_FOUND,
 
-    /** The link names something a link can't play (music, photos, collections). */
+    /** The link names something a link can't play (music, photos, collections, a playlist of music or photos). */
     UNSUPPORTED_ITEM,
 }
 
@@ -66,13 +70,33 @@ class PlayLinkSources(
  * An item link plays a download at once when its server is away; otherwise it waits up to [serverWait] for the server
  * (none in an offline session), fetches the item and picks by kind: a movie, episode or clip plays as it is; a show or
  * season shuffles with [PlayMode.SHUFFLE]; a show plays its On Deck episode, else its first episode (specials last); a
- * season its first unwatched episode, else its first. A catalogue link waits for any server, finds every copy of the
+ * season its first unwatched episode, else its first. A playlist link waits for its server the same way and plays the
+ * video playlist as a queue, in order or shuffled. A catalogue link waits for any server, finds every copy of the
  * title, and resumes the copy watched last.
  */
 class PlayLinkResolver(private val sources: PlayLinkSources, private val serverWait: Duration = SERVER_WAIT) {
     suspend fun resolve(link: DeepLink.Play): PlayLinkResolution = when (val target = link.target) {
         is PlayTarget.Item -> resolveItem(target, link.mode)
+        is PlayTarget.Playlist -> resolvePlaylist(target, link.mode)
         is PlayTarget.Catalog -> resolveCatalog(target, link.mode)
+    }
+
+    private suspend fun resolvePlaylist(target: PlayTarget.Playlist, mode: PlayMode): PlayLinkResolution {
+        if (!waitFor { sources.isServerOnline(target.serverId) && sources.clientFor(target.serverId) != null }) {
+            return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
+        }
+        val client = sources.clientFor(target.serverId) ?: return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
+        val playlist = try {
+            client.fetchPlaylistMetadata(target.playlistId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, e) { "Fetching playlist ${target.playlistId} on ${target.serverId} failed" }
+            return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
+        } ?: return PlayLinkResolution.Failure(PlayLinkFailure.NOT_FOUND)
+        if (playlist.playlistType != "video") return PlayLinkResolution.Failure(PlayLinkFailure.UNSUPPORTED_ITEM)
+        val onServer = if (playlist.serverId == null) playlist.copy(serverId = target.serverId.value) else playlist
+        return PlayLinkResolution.Playlist(onServer, shuffle = mode == PlayMode.SHUFFLE)
     }
 
     private suspend fun resolveItem(target: PlayTarget.Item, mode: PlayMode): PlayLinkResolution {

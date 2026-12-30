@@ -6,6 +6,7 @@ import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.ExternalIds
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
+import com.edde746.plezy.model.MediaPlaylist
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.servers.LibraryLookupResult
 import kotlinx.coroutines.async
@@ -127,6 +128,36 @@ class PlayLinkResolverTest {
         servers.add(Client("s1").apply { itemsById["show"] = item("show", MediaKind.SHOW, "s1") })
         val resolution = servers.resolver().resolve(itemLink("s1", "show", PlayMode.SHUFFLE))
         assertEquals("show", assertIs<PlayLinkResolution.Shuffle>(resolution).item.id)
+    }
+
+    private fun playlistLink(id: String, mode: PlayMode = PlayMode.NEXT) = DeepLink.Play(PlayTarget.Playlist(ServerId("s1"), id), mode)
+
+    @Test
+    fun playsAVideoPlaylistInOrderOrShuffled() = runTest {
+        val video = MediaPlaylist(id = "p1", backend = BackendKind.PLEX, title = "Christmas", playlistType = "video")
+        servers.add(Client("s1").apply { playlistMetadata = { id -> listOf(video, video.copy(id = "music", playlistType = "audio")).firstOrNull { it.id == id } } })
+        val onServer = video.copy(serverId = "s1")
+        assertEquals(PlayLinkResolution.Playlist(onServer, shuffle = false), servers.resolver().resolve(playlistLink("p1")))
+        assertEquals(PlayLinkResolution.Playlist(onServer, shuffle = true), servers.resolver().resolve(playlistLink("p1", PlayMode.SHUFFLE)))
+        assertFails(PlayLinkFailure.UNSUPPORTED_ITEM, servers.resolver().resolve(playlistLink("music")))
+        assertFails(PlayLinkFailure.NOT_FOUND, servers.resolver().resolve(playlistLink("gone")))
+    }
+
+    @Test
+    fun aPlaylistWaitsForItsServer() = runTest {
+        val playlist = MediaPlaylist(id = "p1", backend = BackendKind.PLEX, title = "Christmas", playlistType = "video", serverId = "s1")
+        servers.add(Client("s1").apply { playlistMetadata = { playlist } }, online = false)
+        val resolution = async { servers.resolver().resolve(playlistLink("p1")) }
+        runCurrent()
+        assertTrue(resolution.isActive)
+        servers.online.value += ServerId("s1")
+        assertEquals(PlayLinkResolution.Playlist(playlist, shuffle = false), resolution.await())
+
+        servers.online.value = emptySet()
+        assertFails(PlayLinkFailure.SERVER_UNAVAILABLE, servers.resolver().resolve(playlistLink("p1")))
+        servers.online.value += ServerId("s1")
+        servers.clients.getValue(ServerId("s1")).playlistMetadata = { error("down") }
+        assertFails(PlayLinkFailure.SERVER_UNAVAILABLE, servers.resolver().resolve(playlistLink("p1")))
     }
 
     @Test
