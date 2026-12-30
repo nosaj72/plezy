@@ -954,15 +954,15 @@ final class DetailSearchTests: PlezyUITestCase {
         waitForDetail(of: title)
     }
 
-    /// With Hide spoilers on, an unwatched episode's still (Maestro Episode 3) is blurred past recognition:
-    /// the still in the row's screenshot keeps hardly any of the sharp edges the same still has with the setting off.
+    /// With Hide spoilers on, an unwatched episode's still (Maestro Episode 3) gives way to its show's titled image:
+    /// the row's screenshot has under half the sharp edges the still gives it with the setting off.
     /// The episode is marked unwatched first where another run left it watched. Both are kept as screenshots.
-    func testSpoilerBlurOnUnwatchedEpisode() {
-        let blurred = episodeStillEdges(hideSpoilers: true)
+    func testSpoilerImageOnUnwatchedEpisode() {
+        let hidden = episodeStillEdges(hideSpoilers: true)
         app.terminate()
         let sharp = episodeStillEdges(hideSpoilers: false)
         XCTAssertGreaterThan(sharp, 50, "the still with spoilers shown has sharp edges to count (\(sharp))")
-        XCTAssertLessThan(blurred, sharp / 5, "the unwatched episode's still is blurred with Hide spoilers on: \(blurred) sharp edges against \(sharp)")
+        XCTAssertLessThan(hidden, sharp / 2, "the unwatched episode's still is hidden with Hide spoilers on: \(hidden) sharp edges against \(sharp)")
     }
 
     /// Opens Maestro Show on Season 1 with `hide_spoilers` as given, Maestro Episode 3 unwatched, and counts the sharp
@@ -999,7 +999,7 @@ final class DetailSearchTests: PlezyUITestCase {
         }
         // The still comes over the network.
         Thread.sleep(forTimeInterval: 4)
-        let name = hideSpoilers ? "spoiler blur on" : "spoiler blur off"
+        let name = hideSpoilers ? "spoilers hidden" : "spoilers shown"
         shot(name)
         let screenshot = row.screenshot()
         let attachment = XCTAttachment(screenshot: screenshot)

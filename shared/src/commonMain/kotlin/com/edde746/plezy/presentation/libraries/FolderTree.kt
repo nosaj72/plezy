@@ -14,8 +14,10 @@ import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.formatContentRating
 import com.edde746.plezy.model.formatEpisodeCode
 import com.edde746.plezy.presentation.browse.CardOptions
+import com.edde746.plezy.presentation.browse.MediaCardUi
 import com.edde746.plezy.presentation.browse.LoadState
 import com.edde746.plezy.presentation.browse.showsWatched
+import com.edde746.plezy.presentation.browse.spoilerCardUi
 import com.edde746.plezy.presentation.ratings.formatRating
 import com.edde746.plezy.servers.WatchStateStore
 import com.edde746.plezy.strings.T
@@ -46,8 +48,10 @@ data class FolderRowUi(
     /** The thumbnail is 16:9 (an episode's under the episode-thumbnail setting). */
     val wide: Boolean,
     val watched: Boolean,
-    /** An unwatched episode's thumbnail blurs (hide spoilers). */
+    /** An unwatched episode's thumbnail blurs (hide spoilers), where [titleCard] doesn't take its place. */
     val blurred: Boolean,
+    /** The card whose artwork, the show's titled image, is drawn in place of a hidden [thumb]. */
+    val titleCard: MediaCardUi? = null,
 )
 
 data class FolderTreeUiState(val load: LoadState, val rows: List<FolderRowUi>, val error: String?)
@@ -248,6 +252,7 @@ class FolderTree internal constructor(
             wide = wide,
             watched = item.showsWatched(options),
             blurred = options.hideSpoilers && wide && item.shouldHideSpoiler,
+            titleCard = if (wide) item.spoilerCardUi(context.client(), options) else null,
         )
     }
 

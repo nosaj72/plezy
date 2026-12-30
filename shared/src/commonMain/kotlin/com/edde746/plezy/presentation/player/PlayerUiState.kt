@@ -1,5 +1,6 @@
 package com.edde746.plezy.presentation.player
 
+import com.edde746.plezy.presentation.browse.MediaCardUi
 import com.edde746.plezy.backend.ScrubFrame
 import com.edde746.plezy.input.InputContext
 import com.edde746.plezy.input.PlayerCommand
@@ -296,7 +297,8 @@ data class ChapterItem(val title: String, val start: String, val imageUrl: Strin
 /**
  * One entry of the queue: [key] identifies it ([PlayerCommand.PlayQueueItem]); [title] the episode's or movie's name,
  * [subtitle] the episode's code or the series; [imageUrl] the 16:9 thumbnail; [current] what plays (bold, a play icon).
- * [spoiler]: an unwatched episode under the profile's hide-spoilers setting, whose thumbnail the views blur.
+ * [spoiler]: an unwatched episode under the profile's hide-spoilers setting, whose thumbnail the views blur,
+ * or draw the artwork of [titleCard] (its show's titled image) in place of.
  */
 data class QueueItem(
     val key: String,
@@ -305,6 +307,7 @@ data class QueueItem(
     val imageUrl: String?,
     val current: Boolean,
     val spoiler: Boolean = false,
+    val titleCard: MediaCardUi? = null,
 )
 
 /**

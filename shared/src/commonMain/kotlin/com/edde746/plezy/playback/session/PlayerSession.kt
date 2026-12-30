@@ -1,5 +1,6 @@
 package com.edde746.plezy.playback.session
 
+import com.edde746.plezy.presentation.browse.MediaCardUi
 import com.edde746.plezy.backend.ScrubPreviewSource
 import com.edde746.plezy.backend.TranscodeQualityPreset
 import com.edde746.plezy.data.settings.SkipMode
@@ -212,6 +213,8 @@ data class QueueEntry(
     val imageUrl: String? = null,
     val current: Boolean = false,
     val spoiler: Boolean = false,
+    /** A [spoiler]'s stand-in: the card whose artwork, its show's titled image, is drawn in place of [imageUrl]. */
+    val titleCard: MediaCardUi? = null,
 )
 
 /**

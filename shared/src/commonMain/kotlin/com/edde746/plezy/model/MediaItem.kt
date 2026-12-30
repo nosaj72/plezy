@@ -322,8 +322,11 @@ data class MediaItem(
     /** A season's show (Jellyfin and Emby name it the series, Plex the season's parent); null for anything else. */
     val seasonShowId: String? get() = if (kind == MediaKind.SEASON) grandparentId ?: parentId else null
 
-    /** Unwatched episodes hide spoilers, in-progress ones included. */
-    val shouldHideSpoiler: Boolean get() = kind == MediaKind.EPISODE && !isWatched
+    /** Unwatched episodes hide spoilers, in-progress ones included; those of a YouTube library never do. */
+    val shouldHideSpoiler: Boolean get() = kind == MediaKind.EPISODE && !isWatched && !inYouTubeLibrary
+
+    /** The item's library is one of YouTube videos, told by its name. */
+    private val inYouTubeLibrary: Boolean get() = libraryTitle?.contains("youtube", ignoreCase = true) == true
 
     /** Art that shows nothing of the episode itself. */
     val spoilerSafeArt: String? get() = grandparentArtPath ?: artPath

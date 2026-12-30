@@ -89,9 +89,35 @@ class MediaCardsTest {
         assertEquals("/movie-art", plain.artwork?.path)
         assertEquals(false, plain.titleInArtwork)
 
-        assertEquals(false, episode.toCardUi(backend, options).titleInArtwork, "only Continue Watching's cards")
+        assertEquals(false, episode.toCardUi(backend, options.copy(hideSpoilers = false)).titleInArtwork, "only Continue Watching's cards")
         val bare = episode.copy(grandparentArtPath = null).toCardUi(backend, options.continueWatching())
         assertEquals(listOf(null, false), listOf(bare.fallbackArtwork, bare.blurred), "an unwatched episode's still stays hidden")
+    }
+
+    @Test
+    fun aHiddenSpoilersCardShowsItsShowsTitledImageAndAsksForIt() {
+        val episode = testMediaItem("e", MediaKind.EPISODE, "server-a", thumbPath = "/still", clearLogoPath = "/logo", grandparentId = "show")
+            .copy(grandparentArtPath = "/show-art", grandparentTitle = "Show", title = "The secret")
+        val asked = mutableListOf<String>()
+        val hiding = CardOptions(hideSpoilers = true, wantTitled = { asked += it.id })
+
+        val plain = episode.toCardUi(backend, hiding)
+        assertEquals(listOf("/show-art", null), listOf(plain.artwork?.path, plain.fallbackArtwork?.path))
+        assertEquals(listOf(true, false, false), listOf(plain.titleOnArtwork, plain.titleInArtwork, plain.blurred))
+        assertEquals(listOf("e"), asked)
+        val titled = episode.toCardUi(backend, hiding.copy(titledBackdrops = mapOf("server-a:show" to "https://image/titled.jpg")))
+        assertEquals(listOf("https://image/titled.jpg", "/show-art"), listOf(titled.artwork?.path, titled.fallbackArtwork?.path))
+        assertEquals("Show", episode.toCardUi(backend, hiding.copy(showTitleImplied = true)).artworkTitle, "not the episode's own title")
+
+        asked.clear()
+        for (shown in listOf(episode.copy(viewCount = 1), episode.copy(libraryTitle = "Youtube", summary = "About"))) {
+            val card = shown.toCardUi(backend, hiding)
+            assertEquals("/still", card.artwork?.path)
+            assertEquals(false, card.titleOnArtwork)
+            assertEquals(null, shown.spoilerCardUi(backend, hiding))
+        }
+        assertEquals("About", episode.copy(libraryTitle = "Youtube", summary = "About").toCardUi(backend, hiding).summary)
+        assertEquals(emptyList(), asked)
     }
 
     @Test

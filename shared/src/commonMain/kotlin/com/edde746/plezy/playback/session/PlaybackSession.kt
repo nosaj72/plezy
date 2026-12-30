@@ -313,6 +313,12 @@ class PlaybackSession(
             SubtitleStyle.follow(env.settings.observe()).collect(output::setSubtitleStyle)
         }
         scope.launch { followSettings() }
+        scope.launch {
+            env.titleCardChanges.collect {
+                if (mutableInfo.value.queue.none { it.spoiler }) return@collect
+                updateInfo { info -> info.copy(queue = info.queue.map { if (it.spoiler) it.copy(titleCard = queueItems[it.key]?.let(env.titleCard)) else it }) }
+            }
+        }
         scope.launch { followServers() }
     }
 
@@ -1827,7 +1833,7 @@ class PlaybackSession(
         adjacency = found
         val next = found.next
         if (backend != null) next?.let { scope.launch { env.queue.primeNext(it) } }
-        val entries = env.queue.entries(hide) { e -> backend?.let { b -> imageOf(b, e.thumbPath) } }
+        val entries = env.queue.entries(hide, env.titleCard) { e -> backend?.let { b -> imageOf(b, e.thumbPath) } }
         queueItems = entries.associate { (entry, item) -> entry.key to item }
         updateInfo {
             it.copy(

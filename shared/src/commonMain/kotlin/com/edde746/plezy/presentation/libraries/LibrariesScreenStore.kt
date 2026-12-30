@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -123,6 +124,8 @@ data class LibrariesUiState(
  * @param canAdminister the user may run a library's admin actions: owner or admin of its server, not a non-admin Plex
  *   Home profile.
  * @param notify shows a snackbar (an error's in the error style).
+ * @param titledBackdrops the horizontal images with the title in them and [wantTitled] what looks them up, as
+ *   [CardOptions] has them.
  */
 class LibrariesScreenStore(
     private val libraries: LibrariesStore,
@@ -144,6 +147,8 @@ class LibrariesScreenStore(
     private val canAdminister: (MediaLibrary) -> Boolean,
     private val notify: (text: String, isError: Boolean) -> Unit,
     parentScope: CoroutineScope,
+    titledBackdrops: Flow<Map<String, String>> = flowOf(emptyMap()),
+    private val wantTitled: (MediaItem) -> Unit = {},
 ) {
     private val scope = parentScope.childScope()
     private val mutableState = MutableStateFlow(LibrariesUiState())
@@ -162,6 +167,7 @@ class LibrariesScreenStore(
         settings.observe(AppSettings.showWatchedIndicators),
         settings.observe(AppSettings.showUnwatchedCount),
     ) { mode, number, spoilers, watched, unwatched -> CardOptions(mode, number, spoilers, watched, unwatched) }
+        .combine(titledBackdrops) { options, titled -> options.copy(titledBackdrops = titled, wantTitled = wantTitled) }
         .stateIn(scope, SharingStarted.Eagerly, CardOptions())
 
     init {

@@ -50,6 +50,7 @@ import dev.edde746.mpv.engine.EngineState
 import dev.edde746.mpv.engine.PlaybackOptions
 import dev.edde746.mpv.engine.PlayerEngine
 import dev.edde746.mpv.engine.SubtitleStyle
+import com.edde746.plezy.presentation.browse.MediaCardUi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import com.edde746.plezy.presentation.navigation.PlezyNavigator
@@ -152,6 +153,7 @@ class ActivePlayback internal constructor(
  * @param playExternally plays a server's item, as a play asked for it ([PlayRequest.Item]), in the external player.
  * @param car the vehicle's restrictions, shared with the music session (one observer of the car service).
  * @param accountPreferences the active profile's account preferences: track defaults, and Jellyfin's memory of picks.
+ * @param titleCard an episode's stand-in for its still in the queue, and [titleCardChanges], as [PlaybackEnvironment]'s.
  */
 internal class PlaybackController(
     private val graph: AppGraph,
@@ -166,6 +168,8 @@ internal class PlaybackController(
     private val playExternally: (suspend (MediaItem, PlayRequest.Item) -> ExternalLaunchOutcome)? = null,
     private val car: () -> CarUxRestrictions? = { null },
     private val accountPreferences: AccountPreferencesController,
+    private val titleCard: (MediaItem) -> MediaCardUi? = { null },
+    private val titleCardChanges: Flow<Any?> = emptyFlow(),
 ) {
     private val mutableActive = MutableStateFlow<ActivePlayback?>(null)
 
@@ -221,6 +225,8 @@ internal class PlaybackController(
             downloadedEpisodes = downloadedEpisodes,
             scrubPreviews = !platform.appleTv,
             requests = graph.requestDispatcher,
+            titleCard = titleCard,
+            titleCardChanges = titleCardChanges,
         )
     }
 

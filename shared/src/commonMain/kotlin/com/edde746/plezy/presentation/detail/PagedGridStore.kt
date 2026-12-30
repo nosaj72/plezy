@@ -85,6 +85,8 @@ class PersonStore(
     edited: Flow<EditedItem> = emptyFlow(),
     /** The titles deleted, here or by another app. */
     deletions: Flow<DeletionEvent> = emptyFlow(),
+    /** Emits when [cardOptions] changes: the cards are made anew. */
+    cardChanges: Flow<Any?> = emptyFlow(),
 ) {
     private val scope = parentScope.childScope()
     /** Null until they load, and after that failed. */
@@ -106,6 +108,7 @@ class PersonStore(
         scope.launch { removals.collect { pages.onRemoval(removed, it) } }
         scope.launch { deletions.collect { if (pages.onDeletion(removed, it)) scope.launch { pages.refresh() } } }
         scope.launch { pages.followEdits(edited, route.serverId, { client()?.fetchItem(it) }, ::render) }
+        scope.launch { cardChanges.collect { render() } }
     }
 
     private suspend fun loadDetails() {
@@ -254,6 +257,8 @@ class CollectionStore(
     edited: Flow<EditedItem> = emptyFlow(),
     /** The items deleted, here or by another app. */
     deletions: Flow<DeletionEvent> = emptyFlow(),
+    /** Emits when [cardOptions] changes: the cards are made anew. */
+    cardChanges: Flow<Any?> = emptyFlow(),
 ) {
     private val offlineSource = offline?.takeIf { route.offline }
     private var confirmingDelete = false
@@ -291,6 +296,7 @@ class CollectionStore(
                 scope.launch { pages.refresh() }
             }
         }
+        scope.launch { cardChanges.collect { render() } }
         if (offlineSource == null) {
             watchState?.let { known -> scope.launch { pages.followMarks(known, ::render) } }
             scope.launch { removals.collect { pages.onRemoval(removed, it) } }

@@ -117,6 +117,7 @@ import com.edde746.plezy.playback.queue.fetchAllPlaylistItems
 import com.edde746.plezy.presentation.browse.QueueLaunch
 import com.edde746.plezy.presentation.playlists.PlaylistDetailStore
 import com.edde746.plezy.presentation.browse.hubKey
+import com.edde746.plezy.presentation.browse.spoilerCardUi
 import com.edde746.plezy.presentation.browse.toCardUi
 import com.edde746.plezy.presentation.home.DiscoverStore
 import com.edde746.plezy.presentation.home.HomePlaylists
@@ -224,6 +225,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
@@ -810,6 +812,8 @@ class AppSession(
             },
             notify = mediaActions.menu::show,
             parentScope = scope,
+            titledBackdrops = titledBackdrops.state,
+            wantTitled = wantTitled,
         )
     }, LibrariesScreenStore::close)
 
@@ -975,6 +979,8 @@ class AppSession(
         },
         car = { music.car },
         accountPreferences = accountPreferences,
+        titleCard = { item -> item.spoilerCardUi(ServerId.tryParse(item.serverId)?.let(servers.store::client), cardOptions.value) },
+        titleCardChanges = flow { emitAll(cardChanges) },
     )
 
     init {
@@ -1144,8 +1150,8 @@ class AppSession(
     private fun <T> setting(setting: DeviceSetting<T>): StateFlow<T> =
         graph.data.deviceSettings.observe(setting).stateIn(scope, SharingStarted.Eagerly, setting.default)
 
-    /** How cards show items: the episode poster mode, spoilers, watched and unwatched badges. */
-    val cardOptions: StateFlow<CardOptions> = combine(
+    /** The card settings: the episode poster mode, spoilers, watched and unwatched badges. */
+    private val cardSettings: Flow<CardOptions> = combine(
         storedAppearance,
         graph.data.deviceSettings.observe(
             listOf(AppSettings.hideSpoilers, AppSettings.showEpisodeNumberOnCards, AppSettings.showWatchedIndicators, AppSettings.showUnwatchedCount),
@@ -1158,20 +1164,25 @@ class AppSession(
             showWatchedIndicators = values[AppSettings.showWatchedIndicators],
             showUnwatchedCount = values[AppSettings.showUnwatchedCount],
         )
-    }.stateIn(scope, SharingStarted.Eagerly, CardOptions())
+    }
 
     /** The Continue Watching images chosen by hand, on all the person's Apple TVs. */
     private val backdropPicks =
         BackdropPicks(graph.data.deviceSettings, platform.sharedValues, { graph.clock.now().toEpochMilliseconds() }, scope)
 
-    /** TMDB's horizontal images with the title in them, for Home's Continue Watching and its View all. */
+    /** TMDB's horizontal images with the title in them, for Continue Watching and in place of stills hidden as spoilers. */
     private val titledBackdrops =
         TitledBackdrops(graph.http, BuildTmdbConfig.config, servers.store::client, graph.data.deviceSettings, backdropPicks, graph.clock, scope)
 
-    /** [cardOptions] with the [titledBackdrops] found so far. */
-    private val homeCardOptions: StateFlow<CardOptions> =
-        combine(cardOptions, titledBackdrops.state) { options, titled -> options.copy(titledBackdrops = titled) }
-            .stateIn(scope, SharingStarted.Eagerly, cardOptions.value)
+    private val wantTitled: (MediaItem) -> Unit = { titledBackdrops.want(listOf(it)) }
+
+    /** How cards show items: the [cardSettings], with the [titledBackdrops] found so far. */
+    val cardOptions: StateFlow<CardOptions> =
+        combine(cardSettings, titledBackdrops.state) { options, titled -> options.copy(titledBackdrops = titled, wantTitled = wantTitled) }
+            .stateIn(scope, SharingStarted.Eagerly, CardOptions())
+
+    /** [cardOptions] changed: the screens make their cards anew. */
+    private val cardChanges: Flow<Any?> = cardOptions.drop(1)
 
     private val useGlobalHubs = setting(AppSettings.useGlobalHubs)
     private val showServerNameOnHubs = setting(AppSettings.showServerNameOnHubs)
@@ -1401,6 +1412,7 @@ class AppSession(
                 deletions = servers.deletions.events,
                 pins = pinnedPlaylists,
                 homePlaylists = { discover.value.playlists?.state?.value?.get(route.serverId).orEmpty() },
+                cardChanges = cardChanges,
             )
         }, PlaylistDetailStore::close)
     }
@@ -1456,7 +1468,7 @@ class AppSession(
             HomeStore(
                 discover,
                 servers.store::client,
-                homeCardOptions,
+                cardOptions,
                 showServerNameOnHubs,
                 servers.watchState,
                 mediaActions,
@@ -1480,7 +1492,7 @@ class AppSession(
         val data = discover.state.value
         val toCard = { continueWatching: Boolean ->
             { item: MediaItem ->
-                val options = homeCardOptions.value
+                val options = cardOptions.value
                 item.toCardUi(ServerId.tryParse(item.serverId)?.let(servers.store::client), if (continueWatching) options.continueWatching() else options)
             }
         }
@@ -1497,7 +1509,7 @@ class AppSession(
                     clientOf = { item -> ServerId.tryParse(item.serverId)?.let(servers.store::client) },
                     removals = servers.removals.events,
                     deletions = servers.deletions.events,
-                    cardChanges = titledBackdrops.state.drop(1),
+                    cardChanges = cardChanges,
                 )
             }
         } else {
@@ -1515,6 +1527,7 @@ class AppSession(
                     edited = metadata.edited,
                     removals = servers.removals.events,
                     deletions = servers.deletions.events,
+                    cardChanges = cardChanges,
                 )
             }
         }
@@ -1980,6 +1993,7 @@ class AppSession(
         awaitPlaybackReports = playbacks::awaitEnded,
         placeIn = navigator::placeIn,
         requests = graph.requestDispatcher,
+        cardChanges = cardChanges,
     )
 
     private val seasonPostersOnTabs = graph.data.deviceSettings.observe(AppSettings.showSeasonPostersOnTabs)
@@ -2005,6 +2019,7 @@ class AppSession(
                 servers.removals.events,
                 metadata.edited,
                 servers.deletions.events,
+                cardChanges,
             )
         },
         PersonStore::close,
@@ -2026,6 +2041,7 @@ class AppSession(
                 watchState = servers.watchState,
                 edited = metadata.edited,
                 deletions = servers.deletions.events,
+                cardChanges = cardChanges,
             )
         },
         CollectionStore::close,
@@ -2053,6 +2069,7 @@ class AppSession(
             deletions = servers.deletions.events,
             fetchItem = { serverId, id -> servers.manager.client(serverId)?.fetchItem(id) },
             sessionExpired = servers.store.state.map { state -> state.authErrorServers.map { it.displayName } },
+            cardChanges = cardChanges,
         )
         return navigator.retain(route, { SearchStore(deps, scope) }, SearchStore::close)
     }

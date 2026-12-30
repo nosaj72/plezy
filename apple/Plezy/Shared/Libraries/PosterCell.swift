@@ -158,6 +158,14 @@ final class PosterCell: UICollectionViewCell {
     private var loading: Task<Void, Never>?
     /// The artwork and its fallback have failed, or have no address: the placeholder shows.
     private var failed = false
+    /// The artwork loaded or shown: the card's, or its fallback once that failed.
+    private var showing: Artwork?
+
+    /// The card's title goes over its artwork (`CardArtwork`): the image shown is a background without the title in it.
+    private var showsTitle: Bool {
+        guard let card, card.titleOnArtwork, !failed else { return false }
+        return !(card.titleInArtwork && showing.map { $0.isEqual(card.artwork) } == true)
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -337,6 +345,7 @@ final class PosterCell: UICollectionViewCell {
         loading?.cancel()
         loading = nil
         guard let style, let card else { return }
+        showing = artwork
         image.image = nil
         guard let artwork, let request = style.request(artwork, for: card) else {
             if let fallback { load(fallback, then: nil) } else { fail() }
@@ -360,7 +369,12 @@ final class PosterCell: UICollectionViewCell {
                 if case ImagePipeline.Error.cancelled? = error as? ImagePipeline.Error { return }
                 // A card built later starts at its fallback.
                 if artwork.isEqual(card.artwork), card.fallbackArtwork != nil { FailedArtwork.shared.remember(artwork: artwork) }
-                if let fallback { load(fallback, then: nil) } else { fail() }
+                if let fallback {
+                    load(fallback, then: nil)
+                    updateOverlay()
+                } else {
+                    fail()
+                }
             }
         }
     }
@@ -371,10 +385,11 @@ final class PosterCell: UICollectionViewCell {
         updateOverlay()
     }
 
-    /// The hosted marks and placeholder, on the cards that have either.
+    /// The hosted marks, title and placeholder, on the cards that have any.
     private func updateOverlay() {
         guard let card, let style else { return }
-        guard failed || CardMarks.shows(card) else {
+        let titled = showsTitle
+        guard failed || titled || CardMarks.shows(card) else {
             overlay?.isHidden = true
             return
         }
@@ -383,6 +398,7 @@ final class PosterCell: UICollectionViewCell {
         let configuration = UIHostingConfiguration {
             ZStack {
                 if failed { ArtworkPlaceholder(kind: card.placeholder, title: style.captions ? nil : card.title) }
+                if titled { CardTitleArt(card: card, size: size) }
                 CardMarks(card: card)
             }
             .frame(width: size.width, height: size.height)

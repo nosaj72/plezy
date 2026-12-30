@@ -33,7 +33,9 @@ import com.edde746.plezy.model.CardShape as ItemShape
  * @param titleOnBackdrop the card shows its movie's or show's background with the title's logo over it, an episode its
  *   show's ([continueWatching]).
  * @param titledBackdrops horizontal images with the title in them ([com.edde746.plezy.image.TitledBackdrops]), which
- *   [titleOnBackdrop]'s cards show instead of the background and logo where their title has one.
+ *   [titleOnBackdrop]'s cards show instead of the background and logo where their title has one. An unwatched episode's
+ *   card does so everywhere in place of its still under [hideSpoilers].
+ * @param wantTitled told each item whose still is hidden, so its show's titled image is looked up.
  */
 data class CardOptions(
     val episodePosterMode: EpisodePosterMode = EpisodePosterMode.EPISODE_THUMBNAIL,
@@ -45,11 +47,23 @@ data class CardOptions(
     val showTitleImplied: Boolean = false,
     val titleOnBackdrop: Boolean = false,
     val titledBackdrops: Map<String, String> = emptyMap(),
+    val wantTitled: (MediaItem) -> Unit = {},
 ) {
     /** Continue Watching's cards: all wide whatever the episode poster mode, each title's logo over its background. */
     fun continueWatching(): CardOptions =
         copy(episodePosterMode = EpisodePosterMode.EPISODE_THUMBNAIL, mixedHub = true, titleOnBackdrop = true)
 }
+
+/**
+ * The card whose artwork stands in for [this] episode's still while spoilers are hidden: its show's image as Continue
+ * Watching has it. Null when nothing is hidden, or the show has no image.
+ */
+fun MediaItem.spoilerCardUi(client: MediaBackend?, options: CardOptions): MediaCardUi? =
+    if (options.hideSpoilers && shouldHideSpoiler) {
+        toCardUi(client, options.continueWatching()).takeIf { it.titleOnArtwork || it.titleInArtwork }
+    } else {
+        null
+    }
 
 /** Whether [this] item is drawn with the watched mark. Music never is: a played track or album is no video seen. */
 internal fun MediaItem.showsWatched(options: CardOptions): Boolean =
@@ -67,9 +81,12 @@ fun MediaItem.toCardUi(client: MediaBackend?, options: CardOptions = CardOptions
     val duration = durationMs
     val titleImplied = options.showTitleImplied && kind == MediaKind.EPISODE
     val still = Artwork.of(client, posterThumb(mode, options.mixedHub), shape.imageKind())
-    val backdrop = if (options.titleOnBackdrop && isVideoContent) Artwork.of(client, heroBackdropPaths.firstOrNull(), shape.imageKind()) else null
-    val titled = if (options.titleOnBackdrop) titledBackdropKey?.let(options.titledBackdrops::get)?.let(Artwork::fixed) else null
-    val blurred = spoiler && mode == EpisodePosterMode.EPISODE_THUMBNAIL
+    // The still would show the spoiler: the show's image takes its place.
+    val hidden = spoiler && mode == EpisodePosterMode.EPISODE_THUMBNAIL
+    if (hidden) options.wantTitled(this)
+    val titleImage = options.titleOnBackdrop || hidden
+    val backdrop = if (titleImage && isVideoContent) Artwork.of(client, heroBackdropPaths.firstOrNull(), shape.imageKind()) else null
+    val titled = if (titleImage) titledBackdropKey?.let(options.titledBackdrops::get)?.let(Artwork::fixed) else null
     val seasonLink = if (kind == MediaKind.EPISODE && parentIndex != null && parentId != null) detailRouteOf(this) else null
     return MediaCardUi(
         id = globalKey,
@@ -79,17 +96,18 @@ fun MediaItem.toCardUi(client: MediaBackend?, options: CardOptions = CardOptions
         placeholder = placeholderKind(kind),
         artwork = titled ?: backdrop ?: still,
         fallbackArtwork = when {
-            titled != null -> backdrop ?: still.takeIf { !blurred }
+            titled != null -> backdrop ?: still.takeIf { !hidden }
             // A fallback shows sharp, so not a spoiler's still.
-            backdrop != null -> still.takeIf { it != backdrop && !blurred }
+            backdrop != null -> still.takeIf { it != backdrop && !hidden }
             // 16:9 thumbs never fall back; posters and squares do.
             shape == CardShape.WIDE -> null
             else -> Artwork.of(client, posterThumbFallback(mode, options.mixedHub), shape.imageKind())
         },
-        blurred = blurred && backdrop == null && titled == null,
+        blurred = hidden && backdrop == null && titled == null,
         backdrops = heroBackdropPaths.mapNotNull { Artwork.of(client, it, ImageKind.ART) },
         logo = Artwork.of(client, clearLogoPath, ImageKind.HERO_LOGO),
         titleOnArtwork = backdrop != null,
+        artworkTitle = displayTitle,
         titleInArtwork = titled != null,
         summary = if (spoiler) null else summary?.takeIf { it.isNotBlank() },
         metadata = heroMetadata(),

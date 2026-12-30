@@ -42,6 +42,7 @@ import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.browse.HubUi
 import com.edde746.plezy.presentation.browse.MediaCardUi
 import com.edde746.plezy.presentation.browse.RemovedItems
+import com.edde746.plezy.presentation.browse.spoilerCardUi
 import com.edde746.plezy.presentation.browse.toCardUi
 import com.edde746.plezy.presentation.browse.hubKey
 import com.edde746.plezy.presentation.browse.showsWatched
@@ -146,6 +147,8 @@ class DetailDeps(
     val requests: CoroutineContext = EmptyCoroutineContext,
     /** The deletions the user makes, as they go: the screen or its rows leave at once and come back when refused. */
     val removals: Flow<RemovalEvent> = emptyFlow(),
+    /** Emits when [cardOptions] changes: the rows are made anew. */
+    val cardChanges: Flow<Any?> = emptyFlow(),
 )
 
 /** The download button of a detail screen: its look for an item, and what a press does. */
@@ -348,6 +351,7 @@ class MediaDetailStore(
             }
         }
         scope.launch { deps.edited.collect(::onEdited) }
+        scope.launch { deps.cardChanges.collect { if (item != null) render() } }
         scope.launch {
             deps.playingKey.collect { key ->
                 if (markedWhilePlaying == null || markedWhilePlaying == key) return@collect
@@ -1335,7 +1339,7 @@ class MediaDetailStore(
         if (fullyLoaded && !downloadPending && extrasLoaded && (target != null || episodesSettled)) actionsArrived = true
         scheduleTrackProbe(target)
         val onDeckId = nextUp()?.id
-        val rows = mutableState.value.episodes?.rows?.takeIf { sameRows } ?: episodes.map { episodeRow(it, options, onDeckId) }
+        val rows = mutableState.value.episodes?.rows?.takeIf { sameRows } ?: episodes.map { episodeRow(it, shown, options, onDeckId) }
         val tabs = if (shown.kind == MediaKind.SHOW && !flattened) seasons.map { seasonTab(deps.watchState.apply(it), options) } else emptyList()
         val playable = shown.kind == MediaKind.MOVIE || shown.kind == MediaKind.EPISODE
         val versions = shown.mediaVersions.orEmpty().takeIf { it.size > 1 && playable }.orEmpty()
@@ -1525,7 +1529,16 @@ class MediaDetailStore(
         progress = season.leafWatchFraction?.takeIf { options.showWatchedIndicators && season.isPartiallyWatched },
     )
 
-    private fun episodeRow(episode: MediaItem, options: CardOptions, onDeckId: String?): EpisodeRowUi {
+    /** [this] episode with what its listing leaves out of its [show]: the show's id, name, background and logo. */
+    private fun MediaItem.of(show: MediaItem): MediaItem = if (show.kind != MediaKind.SHOW) this else copy(
+        grandparentId = grandparentId ?: show.id,
+        grandparentTitle = grandparentTitle ?: show.title,
+        grandparentArtPath = grandparentArtPath ?: show.artPath,
+        clearLogoPath = clearLogoPath ?: show.clearLogoPath,
+    )
+
+    /** [show] is the item shown, whose [episode] it is. */
+    private fun episodeRow(episode: MediaItem, show: MediaItem, options: CardOptions, onDeckId: String?): EpisodeRowUi {
         val spoiler = options.hideSpoilers && episode.shouldHideSpoiler
         val offset = episode.viewOffsetMs
         val duration = episode.durationMs
@@ -1549,6 +1562,7 @@ class MediaDetailStore(
             },
             onDeck = episode.id == onDeckId,
             download = if (offline || episode.serverId == null) null else deps.downloads?.episodeStatus(episode),
+            titleCard = if (offline) null else episode.of(show).spoilerCardUi(client, options),
         )
     }
 

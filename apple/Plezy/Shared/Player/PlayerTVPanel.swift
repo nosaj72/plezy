@@ -419,7 +419,7 @@ private extension PlayerPanelTab {
 
 /// The chapters' or the queue's row of the panel across the bottom, as AVKit's chapters: each item a 16:9 thumbnail on
 /// the system's card (lifted under focus), its title and its detail under it (the chapter's start, the episode's line);
-/// an unwatched episode's thumbnail blurred past recognition while spoilers are hidden. The item playing carries the
+/// an unwatched episode's show's titled image in its place while spoilers are hidden. The item playing carries the
 /// now-playing mark over its thumbnail (`nowPlayingMark`, as the iPhone's and the Mac's lists and the music queue mark
 /// theirs; moving while `playing`), its title bold, its title where every item's starts. The current item is scrolled
 /// into view as the row shows. A pick seeks to the chapter or plays the entry; a chapter this device may not seek to (a
@@ -432,6 +432,7 @@ private struct PanelItems: View {
         let placeholder: PlaceholderKind
         let current: Bool
         var spoiler = false
+        var titleCard: MediaCardUi?
         var enabled = true
 
         init(_ chapter: ChapterItem) {
@@ -450,6 +451,7 @@ private struct PanelItems: View {
             placeholder = .episode
             current = entry.current
             spoiler = entry.spoiler
+            titleCard = entry.titleCard
         }
     }
 
@@ -467,9 +469,15 @@ private struct PanelItems: View {
                     ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                         VStack(alignment: .leading, spacing: PosterCard.titleGap(12, artworkHeight: Self.thumbnail.height)) {
                             Button { pick(index) } label: {
-                                RemoteImage(url: item.imageUrl, blurred: item.spoiler) { failed in
-                                    // The playing item's mark stands alone: no placeholder symbol under its bars.
-                                    if failed && !item.current { ArtworkPlaceholder(kind: item.placeholder) }
+                                Group {
+                                    if let card = item.titleCard {
+                                        CardImage(card: card, size: Self.thumbnail)
+                                    } else {
+                                        RemoteImage(url: item.imageUrl, blurred: item.spoiler) { failed in
+                                            // The playing item's mark stands alone: no placeholder symbol under its bars.
+                                            if failed && !item.current { ArtworkPlaceholder(kind: item.placeholder) }
+                                        }
+                                    }
                                 }
                                 .frame(width: Self.thumbnail.width, height: Self.thumbnail.height)
                                 .nowPlayingMark(item.current, playing: playing, scale: 3)

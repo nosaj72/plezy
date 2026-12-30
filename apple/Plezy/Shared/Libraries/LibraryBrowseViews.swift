@@ -1026,12 +1026,18 @@ private struct FolderRowLabel: View {
                 Image(systemName: "folder.fill").accentForeground()
                 Text(row.title).font(.body.weight(.medium)).lineLimit(1)
             } else {
-                RemoteImage(artwork: row.thumb) { failed in
-                    if failed { ArtworkPlaceholder(kind: row.placeholder) }
+                Group {
+                    if let card = row.titleCard {
+                        CardImage(card: card, size: CGSize(width: 120, height: 68))
+                    } else {
+                        RemoteImage(artwork: row.thumb) { failed in
+                            if failed { ArtworkPlaceholder(kind: row.placeholder) }
+                        }
+                        .background(Palette.surfaceContainerHighest)
+                        .frame(width: row.wide ? 120 : 48, height: row.wide ? 68 : 72)
+                        .blur(radius: row.blurred ? 12 : 0)
+                    }
                 }
-                .background(Palette.surfaceContainerHighest)
-                .frame(width: row.wide ? 120 : 48, height: row.wide ? 68 : 72)
-                .blur(radius: row.blurred ? 12 : 0)
                 .clipShape(RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(row.title).font(.body.weight(.medium)).lineLimit(1)

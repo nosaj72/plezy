@@ -326,9 +326,22 @@ struct CardArtworkShape: Shape {
 /// `artwork` is remembered (`FailedArtwork`), so later cards start at the fallback. Blurred past recognition where the
 /// card says (`blurred`: an unwatched episode's own still while spoilers are hidden). The quality labels down the
 /// leading corner, the watched check or the unwatched count at the trailing one, the progress along the foot
-/// (`ArtworkProgress`). A card whose artwork is its background (`titleOnArtwork`) has its title's logo over it
-/// (`CardTitleArt`), unless the image shown has the title in it already (`titleInArtwork`).
+/// (`ArtworkProgress`).
 struct CardArtwork: View {
+    let card: MediaCardUi
+    let size: CGSize
+
+    var body: some View {
+        CardImage(card: card, size: size)
+            // One overlay for the marks a card may have, most cards none: each the artwork's size, its mark at its corner.
+            .overlay { CardMarks(card: card) }
+    }
+}
+
+/// `CardArtwork` without the badges. A card whose artwork is its background (`titleOnArtwork`) has its title's logo over
+/// it (`CardTitleArt`), unless the image shown has the title in it already (`titleInArtwork`). Also what stands in for
+/// an episode's still hidden as a spoiler (`titleCard`), under the marks of the row it is in.
+struct CardImage: View {
     let card: MediaCardUi
     let size: CGSize
 
@@ -357,8 +370,6 @@ struct CardArtwork: View {
         }
         .frame(width: size.width, height: size.height)
         .overlay { if card.titleOnArtwork, !showsTitledArtwork { CardTitleArt(card: card, size: size) } }
-        // One overlay for the marks a card may have, most cards none: each the artwork's size, its mark at its corner.
-        .overlay { CardMarks(card: card) }
     }
 }
 
@@ -403,7 +414,7 @@ struct CardTitleArt: View {
     }
 
     private func title(_ box: CGSize) -> some View {
-        Text(card.title)
+        Text(card.artworkTitle)
             .font(.system(size: size.height * 0.14, weight: .bold))
             .foregroundStyle(.white)
             .lineLimit(2)

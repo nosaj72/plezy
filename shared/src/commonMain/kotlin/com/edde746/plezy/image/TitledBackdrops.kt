@@ -55,7 +55,7 @@ data class RememberedBackdrop(
 )
 
 /**
- * TMDB's horizontal images with the title in them, for Continue Watching's cards ([state]: a title's
+ * TMDB's horizontal images with the title in them, for Continue Watching's cards and in place of the stills hidden as spoilers ([state]: a title's
  * [titledBackdropKey] to the image's URL). [want] looks up the titles it doesn't know: their ids from their server
  * ([MediaBackend.fetchExternalIds]), then TMDB's English backdrops, which are the ones with words on them. The answers
  * are kept across launches ([AppSettings.titledBackdrops]), so the cards show them from the first frame. A lookup that
@@ -83,7 +83,10 @@ class TitledBackdrops(
                 settings.value(AppSettings.titledBackdrops).forEach { known[it.key] = it }
                 // Each pick made here or arriving from another device shows at once.
                 launch { picks.state.collect { publish() } }
-                for (items in wanted) lookUp(items)
+                for (items in wanted) {
+                    // A page of cards asks one by one: what waits is looked up together.
+                    lookUp(items + generateSequence { wanted.tryReceive().getOrNull() }.flatten())
+                }
             }
         }
     }

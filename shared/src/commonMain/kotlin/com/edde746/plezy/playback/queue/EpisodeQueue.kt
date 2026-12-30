@@ -1,5 +1,6 @@
 package com.edde746.plezy.playback.queue
 
+import com.edde746.plezy.presentation.browse.MediaCardUi
 import com.edde746.plezy.jellyfin.JellyfinClient
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.BackendKind
@@ -138,20 +139,26 @@ class EpisodeQueue(
     /**
      * The queue's entries for the queue sheet ([com.edde746.plezy.playback.session.SessionInfo.queue]): each one's
      * title, its series and code (`Show · S1E2`) or year, its thumbnail by [imageUrl] when it has one, the playing one
-     * marked, and an unwatched episode marked as a spoiler when [hideSpoilers]. Keys are the queue's entry ids. Each
+     * marked, and an unwatched episode marked as a spoiler when [hideSpoilers], with its [titleCard]. Keys are the queue's entry ids. Each
      * entry comes with its item, so a pick plays what the sheet showed even after the queue's state moved on.
      */
-    fun entries(hideSpoilers: Boolean, imageUrl: (MediaItem) -> String?): List<Pair<QueueEntry, MediaItem>> {
+    fun entries(
+        hideSpoilers: Boolean,
+        titleCard: (MediaItem) -> MediaCardUi? = { null },
+        imageUrl: (MediaItem) -> String?,
+    ): List<Pair<QueueEntry, MediaItem>> {
         val state = playbackState.state.value
         return state.loadedItems.mapIndexedNotNull { index, item ->
             val id = state.entryId(index) ?: return@mapIndexedNotNull null
+            val spoiler = hideSpoilers && item.shouldHideSpoiler
             QueueEntry(
                 key = id.toString(),
                 title = item.title.orEmpty(),
                 subtitle = formatQueueItemSubtitle(item),
                 imageUrl = item.thumbPath?.let { imageUrl(item) },
                 current = id == state.currentPlayQueueItemId,
-                spoiler = hideSpoilers && item.shouldHideSpoiler,
+                spoiler = spoiler,
+                titleCard = if (spoiler) titleCard(item) else null,
             ) to item
         }
     }

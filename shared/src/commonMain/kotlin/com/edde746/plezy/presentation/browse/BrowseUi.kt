@@ -26,14 +26,16 @@ data class MediaCardUi(
      * never falls back. A failed [artwork] is remembered ([FailedArtwork]), so the next card goes straight here.
      */
     val fallbackArtwork: Artwork? = null,
-    /** The artwork is blurred past recognition: an unwatched episode's own thumbnail under `hide_spoilers`. */
+    /** The artwork is blurred past recognition: an unwatched episode's own thumbnail under `hide_spoilers`, its show having no image to stand in for it. */
     val blurred: Boolean = false,
     /** The item's backgrounds, which the hero and the TV spotlight cycle through. */
     val backdrops: List<Artwork> = emptyList(),
     /** The item's clear logo, which the hero and the spotlight show in place of the title. */
     val logo: Artwork? = null,
-    /** The [artwork] is the item's background, over which the card shows its [logo] (or [title] without one): Continue Watching's. */
+    /** The [artwork] is the item's background, over which the card shows its [logo] (or [artworkTitle] without one): Continue Watching's, and a hidden spoiler's. */
     val titleOnArtwork: Boolean = false,
+    /** The name written on the [artwork] where [titleOnArtwork] has no [logo]: a movie's or show's, never an episode's own. */
+    val artworkTitle: String = title,
     /** The [artwork] has the title in it, so nothing goes over it; its [fallbackArtwork] is drawn as [titleOnArtwork] says. */
     val titleInArtwork: Boolean = false,
     val summary: String? = null,

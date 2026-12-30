@@ -16,7 +16,9 @@ import com.edde746.plezy.servers.TrackerWatchMarks
 import com.edde746.plezy.servers.WatchStateNotifier
 import com.edde746.plezy.trackers.TrackedPlayback
 import kotlinx.coroutines.CoroutineScope
+import com.edde746.plezy.presentation.browse.MediaCardUi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Clock
@@ -45,6 +47,8 @@ import kotlin.time.Clock
  * @param requests where a play's start reads the database and asks the server for its item and source
  *   ([PlaybackSession.prepare]): the app's is off the main thread, so the start never waits behind the frames that
  *   present the player. In place by default.
+ * @param titleCard the card that stands in for an episode's still hidden as a spoiler
+ *   ([com.edde746.plezy.presentation.browse.spoilerCardUi]), and [titleCardChanges] when it may have changed.
  */
 class PlaybackEnvironment(
     val servers: PlaybackServers,
@@ -70,4 +74,6 @@ class PlaybackEnvironment(
     val downloadedEpisodes: suspend (showGlobalKey: String) -> List<MediaItem> = { emptyList() },
     val scrubPreviews: Boolean = true,
     val requests: CoroutineContext = EmptyCoroutineContext,
+    val titleCard: (MediaItem) -> MediaCardUi? = { null },
+    val titleCardChanges: Flow<Any?> = emptyFlow(),
 )

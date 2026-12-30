@@ -944,7 +944,7 @@ struct LeadingThumbnailShape: Shape {
 }
 #endif
 
-/// An episode's still, `size` points: blurred while spoilers are hidden, the icon on the surface without one, the
+/// An episode's still, `size` points: its show's titled image (`titleCard`) in its place while spoilers are hidden, the icon on the surface without one, the
 /// watched check at its top trailing corner, the progress along its foot (`ArtworkProgress`). The still is asked for at
 /// that size as the row is made, not a layout pass later.
 struct EpisodeThumbnail: View {
@@ -954,8 +954,12 @@ struct EpisodeThumbnail: View {
     var body: some View {
         ZStack {
             Palette.surfaceContainerHighest
-            RemoteImage(artwork: row.thumb, blurred: row.blurThumb, size: size) { failed in
-                if failed { ArtworkPlaceholder(kind: .episode) }
+            if let card = row.titleCard {
+                CardImage(card: card, size: size)
+            } else {
+                RemoteImage(artwork: row.thumb, blurred: row.blurThumb, size: size) { failed in
+                    if failed { ArtworkPlaceholder(kind: .episode) }
+                }
             }
         }
         .frame(width: size.width, height: size.height)

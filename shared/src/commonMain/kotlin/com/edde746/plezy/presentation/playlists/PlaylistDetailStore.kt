@@ -121,6 +121,8 @@ class PlaylistDetailStore(
     private val pins: PinnedPlaylists? = null,
     /** The server's playlists as Home has them, which name the pinned ones. */
     private val homePlaylists: () -> List<MediaPlaylist> = { emptyList() },
+    /** Emits when [cardOptions] changes: the rows are made anew. */
+    cardChanges: Flow<Any?> = emptyFlow(),
 ) {
     private val scope = parentScope.childScope()
     private val mutableState = MutableStateFlow(PlaylistDetailState())
@@ -164,6 +166,7 @@ class PlaylistDetailStore(
         scope.launch {
             pins?.state?.collect { mutableState.value = mutableState.value.copy(pinned = pinned(), canArrangePins = canArrangePins()) }
         }
+        scope.launch { cardChanges.collect { publish() } }
         load()
     }
 

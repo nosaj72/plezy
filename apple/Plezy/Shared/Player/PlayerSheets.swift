@@ -47,6 +47,7 @@ struct PlayerSheets: ViewModifier {
                             current: item.current,
                             playing: !state.paused,
                             spoiler: item.spoiler,
+                            titleCard: item.titleCard,
                             id: "player.menu.item.\(index)"
                         ) {
                             store.dispatch(command: PlayerCommandPlayQueueItem(key: item.key))
@@ -165,7 +166,7 @@ private struct PlayerListPage<Rows: View>: View {
 }
 
 /// A chapter or a queue entry, alike: its 16:9 thumbnail, 64 × 36 so a row stays the height of its two lines of text
-/// (the `placeholder` kind's symbol where it has none; an unwatched episode's blurred past recognition while spoilers
+/// (the `placeholder` kind's symbol where it has none; an unwatched episode's show's titled image while spoilers
 /// are hidden), its title over its detail (the chapter's start, the episode's line). The one playing carries the
 /// now-playing mark on its thumbnail (`nowPlayingMark`, the equalizer the music queue's playing row has), its title
 /// semibold, selected and valued "Now playing" for VoiceOver; the title starts where every row's does. A pick seeks to
@@ -178,15 +179,22 @@ private struct PlayerListRow: View {
     let current: Bool
     let playing: Bool
     var spoiler = false
+    var titleCard: MediaCardUi?
     let id: String
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                RemoteImage(url: imageUrl, blurred: spoiler) { failed in
-                    // The playing row's mark stands alone: no placeholder symbol under its bars.
-                    if failed && !current { ArtworkPlaceholder(kind: placeholder) }
+                Group {
+                    if let titleCard {
+                        CardImage(card: titleCard, size: CGSize(width: 64, height: 36))
+                    } else {
+                        RemoteImage(url: imageUrl, blurred: spoiler) { failed in
+                            // The playing row's mark stands alone: no placeholder symbol under its bars.
+                            if failed && !current { ArtworkPlaceholder(kind: placeholder) }
+                        }
+                    }
                 }
                     .frame(width: 64, height: 36)
                     .nowPlayingMark(current, playing: playing)

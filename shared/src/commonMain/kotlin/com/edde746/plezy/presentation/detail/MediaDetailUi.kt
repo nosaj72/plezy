@@ -205,7 +205,7 @@ data class EpisodeRowUi(
     /** Null when hidden as a spoiler or empty. */
     val summary: String?,
     val thumb: Artwork?,
-    /** Spoilers hidden: the thumbnail is drawn blurred. */
+    /** Spoilers hidden: the thumbnail is drawn blurred, where [titleCard] doesn't take its place. */
     val blurThumb: Boolean,
     /** Duration, air date, ★ rating, quality labels, size: the row's metadata, joined with bullets. */
     val metadata: List<String>,
@@ -216,6 +216,8 @@ data class EpisodeRowUi(
     val onDeck: Boolean,
     /** The row's leading download icon (online only); null when the episode isn't downloaded. */
     val download: EpisodeDownloadUi? = null,
+    /** Spoilers hidden: the card whose artwork, its show's titled image, is drawn in place of [thumb]. */
+    val titleCard: MediaCardUi? = null,
 )
 
 /**

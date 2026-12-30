@@ -160,6 +160,8 @@ class SearchDeps(
     /** The names of the servers the profile sees that refused its sign-in (the session expired), as they change. */
     val sessionExpired: Flow<List<String>> = flowOf(emptyList()),
     val debounce: Duration = 500.milliseconds,
+    /** Emits when [cardOptions] changes: the results' cards are made anew. */
+    val cardChanges: Flow<Any?> = emptyFlow(),
 )
 
 /**
@@ -214,6 +216,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
 
     init {
         scope.launch { deps.watchStates.collect(::onWatchState) }
+        scope.launch { deps.cardChanges.collect { if (result != null) publish(searching = mutableState.value.searching) } }
         scope.launch { deps.edited.collect { edit -> refetch(edit.serverId) { it.id == edit.itemId } } }
         scope.launch {
             deps.removals.collect {

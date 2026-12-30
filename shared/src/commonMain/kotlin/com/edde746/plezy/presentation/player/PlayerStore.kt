@@ -3180,7 +3180,7 @@ class PlayerStore(
             nextChapterTitle = nextChapterIndex(chapterList, at)?.let { chapterItems.getOrNull(it)?.title },
             // Hidden by the subtitle shortcut, and not shown again since (the shortcut, a pick in the menu).
             subtitlesHidden = hiddenSubtitle != null && selectedTrack(TrackKind.SUBTITLE) == null,
-            queue = info.queue.map { QueueItem(it.key, it.title, it.subtitle, it.imageUrl, it.current, it.spoiler) },
+            queue = info.queue.map { QueueItem(it.key, it.title, it.subtitle, it.imageUrl, it.current, it.spoiler, it.titleCard) },
             sourceAudioTracks = info.sourceAudio.takeIf { it.size > 1 }
                 ?.map { TrackItem(it.id.toLong(), it.label, it.detail, it.selected) }
                 .orEmpty(),

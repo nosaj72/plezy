@@ -66,6 +66,12 @@ class ContentUtilsTest {
     }
 
     @Test
+    fun aYouTubeLibrarysEpisodesNeverHideSpoilers() {
+        assertFalse(episode().copy(libraryTitle = "Youtube").shouldHideSpoiler)
+        assertTrue(episode().copy(libraryTitle = "TV Shows").shouldHideSpoiler)
+    }
+
+    @Test
     fun spoilerSafeArtPrefersTheShowsArt() {
         assertEquals("/show", episode().copy(grandparentArtPath = "/show", artPath = "/ep").spoilerSafeArt)
         assertEquals("/ep", episode().copy(artPath = "/ep").spoilerSafeArt)
