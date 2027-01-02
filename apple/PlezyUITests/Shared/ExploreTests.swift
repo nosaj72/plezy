@@ -9,8 +9,12 @@ import XCTest
 final class ExploreTests: PlezyUITestCase {
     private let seerrUrl = "\(testSeerr)/run/\(UUID().uuidString)"
 
+    /// The instance's account that may not request in 4K: a title stays requestable for one that may, whatever its
+    /// normal quality's state.
+    private var hdAccount: String { "basic@plezy.test:basic@\(seerrUrl)" }
+
     func testRequestFromExplore() throws {
-        launchDev(arguments: ["--dev-open", "explore", "--dev-seerr", "maestro@plezy.test:maestro@\(seerrUrl)"])
+        launchDev(arguments: ["--dev-open", "explore", "--dev-seerr", hdAccount])
         require("explore.screen", timeout: 60, "Explore")
         require("hub.explore:seerr:popularMovies", timeout: 30, "the Popular Movies shelf")
         require("hub.explore:seerr:trending", "the Trending shelf")
@@ -114,10 +118,26 @@ final class ExploreTests: PlezyUITestCase {
     }
 
     #if os(tvOS)
+    /// Apple TV: Up from any cast card reaches the detail's actions, not only from the card under them (Plezy Anime
+    /// Quest's only action, Request, stands over the first).
+    func testUpFromACastCardReachesTheActions() throws {
+        launchDev(arguments: ["--dev-open", "explore", "--dev-seerr", hdAccount])
+        require("explore.screen", timeout: 60, "Explore")
+        require("hub.explore:seerr:popularMovies", timeout: 30, "the Popular Movies shelf")
+        activate(card("Plezy Anime Quest"))
+        require("catalogDetail.screen", "Plezy Anime Quest's detail")
+        let request = require("catalogDetail.request", timeout: 15, "the Request action")
+        if !waitUntil(10, { request.hasFocus }) { return fail("the detail opens with focus on \(focusedId), not Request") }
+        let second = require("catalogDetail.cast.1", timeout: 15, "the second cast member")
+        walkFocus(to: second, "the second cast member")
+        pressAndSettle(.up)
+        if !waitUntil(3, { request.hasFocus }) { fail("Up from the second cast member focuses \(focusedId), not Request") }
+    }
+
     /// Apple TV: the request sheet closing hands focus back to the detail's Request, cancelled (its Cancel or Menu) or
     /// sent; sent, Request turns into the Requested status, which keeps the focus.
     func testRequestSheetGivesFocusBackToRequest() throws {
-        launchDev(arguments: ["--dev-open", "explore", "--dev-seerr", "maestro@plezy.test:maestro@\(seerrUrl)"])
+        launchDev(arguments: ["--dev-open", "explore", "--dev-seerr", hdAccount])
         require("explore.screen", timeout: 60, "Explore")
         require("hub.explore:seerr:popularMovies", timeout: 30, "the Popular Movies shelf")
         activate(card("Unrequested Utopia"))
@@ -143,14 +163,7 @@ final class ExploreTests: PlezyUITestCase {
         if !waitUntil(5, { steps.hasFocus(request) }) { fail("Request lost the focus as Menu closed the sheet") }
 
         activate(request)
-        let submit = require("seerrRequest.submit", timeout: 30, "the sheet's Request")
-        // Down to the form's Request: `activate` would take Request in 4K, whose label starts with Request, for it.
-        let focusedCell = app.cells.matching(NSPredicate(format: "hasFocus == true")).firstMatch
-        for _ in 0..<8 where !(submit.hasFocus || focusedCell.label == submit.label) {
-            XCUIRemote.shared.press(.down)
-            _ = waitUntil(0.5) { submit.hasFocus || focusedCell.label == submit.label }
-        }
-        XCUIRemote.shared.press(.select)
+        activate(require("seerrRequest.submit", timeout: 30, "the sheet's Request"))
         if !element("seerrRequest.sheet").waitForNonExistence(timeout: 20) { fail("the request sheet stayed open") }
         let requested = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier == 'catalogDetail.request' AND label CONTAINS 'Requested'")).firstMatch
@@ -158,6 +171,32 @@ final class ExploreTests: PlezyUITestCase {
         XCTAssertNotEqual(requested.elementType, .button, "Requested drawn as a button")
         if !waitUntil(5, { steps.hasFocus(requested) }) { fail("Requested doesn't have the focus after the request") }
         shot("focus after request")
+    }
+
+    /// Apple TV: Cancel, the one button while the request sheet loads, hands the focus to Request as the form comes in.
+    func testRequestSheetFocusesRequestOnceLoaded() throws {
+        let fake = try XCTUnwrap(URLComponents(string: seerrUrl))
+        guard let proxy = ServerProxy(upstream: try XCTUnwrap(fake.url)) else { return fail("no proxy in front of the fake Seerr") }
+        addTeardownBlock { proxy.stop() }
+        // An account that may not request in 4K, so Request heads the form.
+        launchDev(arguments: ["--dev-open", "explore", "--dev-seerr", "basic@plezy.test:basic@\(proxy.url)\(fake.path)"])
+        require("explore.screen", timeout: 60, "Explore")
+        require("hub.explore:seerr:popularMovies", timeout: 30, "the Popular Movies shelf")
+        activate(card("Unrequested Utopia"))
+        require("catalogDetail.screen", "Unrequested Utopia's detail")
+        let request = require("catalogDetail.request", timeout: 15, "the Request action")
+        proxy.hold(everyPathContaining: "/api/")
+        activate(request)
+        let cancel = require("seerrRequest.cancel", timeout: 30, "the sheet's Cancel")
+        let steps = LibrarySteps(test: self)
+        if !waitUntil(10, { steps.hasFocus(cancel) }) { fail("Cancel hasn't the focus while the sheet loads: \(focusedId)") }
+        XCTAssertFalse(element("seerrRequest.submit").exists, "Request shows while the sheet loads")
+        shot("request sheet loading")
+        proxy.release()
+        let submit = require("seerrRequest.submit", timeout: 30, "the sheet's Request")
+        let moved = waitUntil(5) { steps.hasFocus(submit) }
+        shot("request sheet loaded", settled: true)
+        if !moved { fail("Request hasn't the focus once the sheet has loaded: \(focusedId)") }
     }
     #endif
 
@@ -211,6 +250,10 @@ final class ExploreTests: PlezyUITestCase {
         require("hub.explore:seerr:popularMovies", timeout: 30, "Seerr's Popular Movies shelf")
         // The tab bar (or sidebar) the card's shelf scrolls beside comes into the tree a moment after the shelves.
         _ = element("nav.explore").exists(within: 5)
+        #if os(tvOS)
+        // Lets the launch's first focus settle: the tab bar has it for a moment, and a Select then goes there.
+        sleep(3)
+        #endif
         activate(card("Maestro Movie"))
         require("catalogDetail.screen", "Maestro Movie's detail")
         let facts = ["catalogDetail.meta", "catalogDetail.genres", "catalogDetail.stats"].map { element($0) }.filter { $0.exists(within: 20) }
@@ -287,6 +330,50 @@ final class ExploreTests: PlezyUITestCase {
         require("detail.screen", timeout: 20, "the copy's own detail")
     }
 
+    /// While Seerr holds a title's details its page shows the title alone; the overview, the genres and the actions then
+    /// come in together, so an overview that showed before them never moves down under them.
+    func testTheDetailsComeInTogether() throws {
+        let fake = try XCTUnwrap(URLComponents(string: seerrUrl))
+        guard let proxy = ServerProxy(upstream: try XCTUnwrap(fake.url)) else { return fail("no proxy in front of the fake Seerr") }
+        addTeardownBlock { proxy.stop() }
+        launchDev(arguments: ["--dev-open", "explore", "--dev-seerr", "maestro@plezy.test:maestro@\(proxy.url)\(fake.path)"])
+        require("explore.screen", timeout: 60, "Explore")
+        require("hub.explore:seerr:popularMovies", timeout: 30, "the Popular Movies shelf")
+        proxy.hold(everyPathContaining: "/movie/")
+        activate(card("Maestro Movie"))
+        require("catalogDetail.screen", "Maestro Movie's detail")
+        if proxy.heldPath(within: 20) == nil { return fail("the page never asked for the title's details") }
+        let title = element("catalogDetail.title").exists(within: 10) ? element("catalogDetail.title") : element("catalogDetail.logo")
+        if !title.exists { return fail("the page shows no title while its details are held") }
+        let titleTop = title.frame.minY
+        shot("details held", settled: true)
+        for id in ["catalogDetail.overview", "catalogDetail.genres", "catalogDetail.meta", "catalogDetail.request", "catalogDetail.trailer"] {
+            XCTAssertFalse(element(id).exists, "\(id) shows before the details")
+        }
+        #if os(tvOS)
+        // The title holds focus meanwhile: Menu goes back to Explore, not out of the app.
+        XCUIRemote.shared.press(.menu)
+        XCTAssertTrue(element("catalogDetail.screen").waitForNonExistence(timeout: 10), "Menu on the held page leaves it")
+        require("explore.screen", timeout: 10, "Explore again after Menu on the held page")
+        // Opened again, still held: focus comes to the page once its actions do.
+        activate(card("Maestro Movie"))
+        require("catalogDetail.screen", "Maestro Movie's detail again")
+        if !title.exists(within: 10) { return fail("the page shows no title while its details are held again") }
+        proxy.release()
+        #else
+        proxy.release()
+        #endif
+        require("catalogDetail.request", timeout: 20, "the loaded details' Request")
+        require("catalogDetail.overview", timeout: 20, "the overview")
+        shot("details in", settled: true)
+        XCTAssertEqual(title.frame.minY, titleTop, accuracy: 2, "the title moved as the details came in")
+        #if os(tvOS)
+        let steps = LibrarySteps(test: self)
+        let actions = ["catalogDetail.watchlist", "catalogDetail.request", "catalogDetail.trailer"].map { element($0) }
+        XCTAssertTrue(waitUntil(5) { actions.contains { steps.hasFocus($0) } }, "focus on the first action once settled")
+        #endif
+    }
+
     /// A title whose overview runs past the screen shows three lines and More, which gives the rest: in place, and on
     /// Apple TV in a panel the remote scrolls to the text's end.
     func testALongOverviewReadsToItsEnd() throws {
@@ -300,6 +387,7 @@ final class ExploreTests: PlezyUITestCase {
         require("hub.explore:seerr:popularMovies", timeout: 30, "the Popular Movies shelf")
         activate(card("Maestro Movie"))
         require("catalogDetail.screen", "Maestro Movie's detail")
+        require("catalogDetail.request", timeout: 20, "the loaded details' Request")
         require("catalogDetail.overview", timeout: 20, "the overview")
         shot("catalog long overview")
         let more = require("catalogDetail.overview.toggle", timeout: 5, "the overview's More")

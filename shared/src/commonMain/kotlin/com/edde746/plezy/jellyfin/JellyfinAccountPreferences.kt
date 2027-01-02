@@ -43,16 +43,17 @@ internal class JellyfinAccountPreferences(private val core: JellyfinCore) {
         return fromConfiguration(configuration(user.data) ?: JsonObject(emptyMap()), rewatching)
     }
 
-    /** The rewatching switch alone, for Next Up before the preferences page opens; a failure leaves it off. */
-    suspend fun loadRewatchingInNextUp() {
-        try {
-            val display = core.get(displayPreferencesPath, displayPreferencesQuery).throwIfError()
-            core.rewatchingInNextUp = readRewatchingInNextUp(display.data) ?: false
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, e) { "Next Up rewatching switch unavailable" }
-        }
+    /** The rewatching switch alone, for Next Up before the preferences page opens; false when it couldn't be read. */
+    suspend fun loadRewatchingInNextUp(): Boolean = try {
+        val display = core.get(displayPreferencesPath, displayPreferencesQuery).throwIfError()
+        core.rewatchingInNextUp = readRewatchingInNextUp(display.data) ?: false
+        // Anything else is not the server's answer: a captive portal's page comes with a 200 too.
+        display.data is JsonObject
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, e) { "Next Up rewatching switch unavailable" }
+        false
     }
 
     /**
@@ -123,7 +124,6 @@ internal class JellyfinAccountPreferences(private val core: JellyfinCore) {
             rememberAudioSelections = flexibleBool(configuration["RememberAudioSelections"]),
             rememberSubtitleSelections = flexibleBool(configuration["RememberSubtitleSelections"]),
             autoPlayNextEpisode = flexibleBool(configuration["EnableNextEpisodeAutoPlay"]),
-            displayMissingEpisodes = flexibleBool(configuration["DisplayMissingEpisodes"]),
             hidePlayedInLatest = flexibleBool(configuration["HidePlayedInLatest"]),
             displayCollectionsView = flexibleBool(configuration["DisplayCollectionsView"]),
             rewatchingInNextUp = rewatchingInNextUp,
@@ -141,7 +141,6 @@ internal class JellyfinAccountPreferences(private val core: JellyfinCore) {
                     AccountPreferenceKey.REMEMBER_AUDIO_SELECTIONS -> "RememberAudioSelections" to JsonPrimitive(value as Boolean)
                     AccountPreferenceKey.REMEMBER_SUBTITLE_SELECTIONS -> "RememberSubtitleSelections" to JsonPrimitive(value as Boolean)
                     AccountPreferenceKey.AUTO_PLAY_NEXT_EPISODE -> "EnableNextEpisodeAutoPlay" to JsonPrimitive(value as Boolean)
-                    AccountPreferenceKey.DISPLAY_MISSING_EPISODES -> "DisplayMissingEpisodes" to JsonPrimitive(value as Boolean)
                     AccountPreferenceKey.HIDE_PLAYED_IN_LATEST -> "HidePlayedInLatest" to JsonPrimitive(value as Boolean)
                     AccountPreferenceKey.DISPLAY_COLLECTIONS_VIEW -> "DisplayCollectionsView" to JsonPrimitive(value as Boolean)
                     AccountPreferenceKey.REWATCHING_IN_NEXT_UP ->

@@ -279,7 +279,7 @@ private struct SettingsRowsContent: View {
             if let row { model.lastFocused = row }
         }
         .task(id: state.loading) {
-            guard !state.loading, page != .hub || !FocusRestore.focusInChrome else { return }
+            guard !state.loading else { return }
             let target = model.lastFocused ?? groups.first?.rows.first?.id
             await FocusRestore.restore($focused, to: target, hold: 0.5, replacing: model.lastFocused != nil)
         }
@@ -356,7 +356,6 @@ private struct SettingsProfileSection: View {
                 .contentShape(Rectangle())
             }
             .formRowButtonStyle()
-            .disabled(state.switching)
             .accessibilityValue(offline ? T.shared.downloads.syncRuleOffline : "")
             .accessibilityIdentifier("settings.profile.switch")
             .entriesDialog(
@@ -385,7 +384,7 @@ private struct SettingsProfileSection: View {
     }
 
     private func openPicker() {
-        app.navigator.navigate(route: RouteProfilePicker(required: false, manage: false))
+        app.navigator.navigate(route: RouteProfilePicker(required: false, manage: false, covers: false))
     }
 
     private func title(_ name: String, locked: Bool) -> some View {

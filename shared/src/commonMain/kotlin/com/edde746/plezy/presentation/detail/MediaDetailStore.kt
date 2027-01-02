@@ -20,6 +20,7 @@ import com.edde746.plezy.model.MediaHub
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.MediaRatingSource
+import com.edde746.plezy.model.MediaRole
 import com.edde746.plezy.model.MediaVersion
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.buildGlobalKey
@@ -41,6 +42,7 @@ import com.edde746.plezy.plex.shouldShowPlexEpisodesDirectly
 import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.browse.HubUi
 import com.edde746.plezy.presentation.browse.MediaCardUi
+import com.edde746.plezy.presentation.browse.MenuPlace
 import com.edde746.plezy.presentation.browse.RemovedItems
 import com.edde746.plezy.presentation.browse.spoilerCardUi
 import com.edde746.plezy.presentation.browse.toCardUi
@@ -57,10 +59,12 @@ import com.edde746.plezy.servers.DeletionEvent
 import com.edde746.plezy.servers.ObservedRow
 import com.edde746.plezy.servers.RemovalEvent
 import com.edde746.plezy.servers.WatchActions
+import com.edde746.plezy.servers.WatchLanding
 import com.edde746.plezy.servers.WatchMarkOutcome
 import com.edde746.plezy.servers.WatchStateChangeType
 import com.edde746.plezy.servers.WatchStateEvent
 import com.edde746.plezy.servers.WatchStateStore
+import com.edde746.plezy.servers.one
 import com.edde746.plezy.strings.T
 import com.edde746.plezy.trackers.ratings.withCommunityRatings
 import kotlin.time.Duration.Companion.milliseconds
@@ -78,8 +82,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -149,6 +155,10 @@ class DetailDeps(
     val removals: Flow<RemovalEvent> = emptyFlow(),
     /** Emits when [cardOptions] changes: the rows are made anew. */
     val cardChanges: Flow<Any?> = emptyFlow(),
+    /** The server answers and the active profile sees it: only then do pages that read it (a person's) open. */
+    val serverUsable: (ServerId) -> Boolean = { true },
+    /** Emits when a server connects or drops, or the servers the profile sees change: [serverUsable] is asked again. */
+    val serverChanges: Flow<Unit> = emptyFlow(),
 )
 
 /** The download button of a detail screen: its look for an item, and what a press does. */
@@ -283,6 +293,9 @@ class MediaDetailStore(
     private var launching: PlayQueueLaunch? = null
     private var focusedEpisodeId: String? = null
     private var episodeDownloadsJob: Job? = null
+
+    /** Waits for the season chosen on TV to stay chosen. */
+    private var seasonRest: Job? = null
     private var reloadJob: Job? = null
 
     /**
@@ -343,7 +356,14 @@ class MediaDetailStore(
         scope.launch { deps.removals.collect(::onRemoval) }
         // Every row resolves against the session's watch state as it renders: a mark made anywhere shows at once.
         scope.launch {
+            val settle: WatchLanding = deps.watchState::settled
             deps.watchState.changes.collect {
+                if (!countsDownloads) {
+                    item = item?.let(settle::one)
+                    allSeasons = settle(allSeasons)
+                }
+                onDeck = onDeck?.let(settle::one)
+                for (pager in pagers.values) pager.update(deps.watchState::settled)
                 extras = deps.watchState.settled(extras)
                 for (own in seasonExtras.entries) own.setValue(deps.watchState.settled(own.value))
                 relatedHubs = relatedHubs.map { it.copy(items = deps.watchState.settled(it.items)) }
@@ -352,6 +372,8 @@ class MediaDetailStore(
         }
         scope.launch { deps.edited.collect(::onEdited) }
         scope.launch { deps.cardChanges.collect { if (item != null) render() } }
+        // The cast and the directors are links only while their server can be used.
+        scope.launch { deps.serverChanges.map { peopleOpen }.distinctUntilChanged().collect { if (item != null) render() } }
         scope.launch {
             deps.playingKey.collect { key ->
                 if (markedWhilePlaying == null || markedWhilePlaying == key) return@collect
@@ -390,21 +412,22 @@ class MediaDetailStore(
         val supplements = route.seed?.takeIf { it.kind == MediaKind.MOVIE || it.kind == MediaKind.SHOW }?.let { requestSupplements(client) }
         supplements?.let { requested ->
             scope.launch {
-                val related = requested.related.await()
+                val related = requested.related()
                 if (supplementsLoaded) return@launch
-                relatedHubs = related.filter { it.items.isNotEmpty() }
+                relatedHubs = related
                 render()
             }
         }
         var failure: Exception? = null
         var landed: MediaItem? = null
         val fetch = ++itemFetchesSent
+        val land = deps.watchState.landing()
         val settled = try {
-            client.fetchItemWithOnDeck(itemId) { first ->
+            client.fetchItemWithOnDeck(itemId, backgroundRefresh = true) { first ->
                 landed = first
                 // The item shows as it lands, unless another load has settled the screen by then.
                 if (fullyLoaded || itemFailed || first.kind == MediaKind.SEASON || !showsItemFetch(fetch)) return@fetchItemWithOnDeck
-                item = first.stamped(client)
+                item = land.one(first.stamped(client))
                 showingSeed = false
                 render()
             }
@@ -415,7 +438,7 @@ class MediaDetailStore(
             failure = e
             null
         }
-        val fetched = settled?.item?.stamped(client) ?: landed?.stamped(client)
+        val fetched = (settled?.item ?: landed)?.let { land.one(it.stamped(client)) }
         val loaded = fetched ?: route.seed?.stamped(client)
         if (fetched == null) loadError = failure?.let(::failureText)
         if (loaded == null) {
@@ -428,7 +451,7 @@ class MediaDetailStore(
         // A refresh sent after this load whose answer landed first shows the newer item and on-deck episode.
         if (showsItemFetch(fetch) || item == null) {
             item = loaded
-            onDeck = settled?.onDeckEpisode?.stamped(client)
+            onDeck = settled?.onDeckEpisode?.let { land.one(it.stamped(client)) }
         }
         showingSeed = false
         placeInLibrary(loaded)
@@ -475,8 +498,9 @@ class MediaDetailStore(
 
     private suspend fun retryDetails(client: MediaBackend) {
         val fetch = ++itemFetchesSent
+        val land = deps.watchState.landing()
         val settled = try {
-            client.fetchItemWithOnDeck(itemId)
+            client.fetchItemWithOnDeck(itemId, backgroundRefresh = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -485,10 +509,10 @@ class MediaDetailStore(
             render()
             return
         }
-        val fetched = settled.item?.stamped(client) ?: return
+        val fetched = settled.item?.let { land.one(it.stamped(client)) } ?: return
         if (showsItemFetch(fetch)) {
             item = fetched
-            onDeck = settled.onDeckEpisode?.stamped(client) ?: onDeck
+            onDeck = settled.onDeckEpisode?.let { land.one(it.stamped(client)) } ?: onDeck
         }
         loadError = null
         placeInLibrary(fetched)
@@ -603,13 +627,16 @@ class MediaDetailStore(
         }
         if (loaded.kind != MediaKind.SHOW) return
         episodeDownloadsJob?.cancel()
-        episodeDownloadsJob = scope.launch { downloads.changes.collect { render() } }
+        episodeDownloadsJob = scope.launch {
+            downloads.changes.map { allEpisodes().map(downloads::episodeStatus) }.distinctUntilChanged().collect { render() }
+        }
     }
 
     private suspend fun loadSeasons(client: MediaBackend, show: MediaItem) {
         seasonsLoad = SectionLoad.LOADING
         render()
         val prefs = scope.async { libraryPrefs(client, show) }
+        val land = deps.watchState.landing()
         val children = try {
             client.fetchChildren(show.id).filter { it.kind == MediaKind.SEASON }.map { it.stamped(client, show) }
         } catch (e: CancellationException) {
@@ -624,7 +651,7 @@ class MediaDetailStore(
             BackendKind.PLEX -> shouldShowPlexEpisodesDirectly(show, children, prefs.await())
             else -> children.size <= 1
         }
-        allSeasons = children
+        allSeasons = land(children)
         seasonsLoad = if (children.isEmpty() && !flattened) SectionLoad.EMPTY else SectionLoad.CONTENT
         selectedSeason = preferredSeasonIndex(children, initialSeasonId, onDeckEpisode = onDeck)
         render()
@@ -663,7 +690,9 @@ class MediaDetailStore(
     /** Loads [season]'s first page (a flattened show without seasons: the show's playable descendants). */
     private suspend fun loadFirstPage(season: MediaItem?) {
         val key = season?.id ?: FLAT_KEY
-        val pager = pagers.getOrPut(key) { AppendPager(MediaItem::id, { start -> fetchPage(client, season, start) }, ::render, removed::contains) }
+        val pager = pagers.getOrPut(key) {
+            AppendPager(MediaItem::id, { start -> fetchPage(client, season, start) }, ::render, removed::contains, landing = { deps.watchState.landing().takeIf { !offline } })
+        }
         if (!pager.loadFirst()) return
         if (key == selectedKey() && onDeck == null) {
             ensureFallbackOnDeck(pager.items)
@@ -692,9 +721,10 @@ class MediaDetailStore(
             }
             show.kind == MediaKind.SHOW -> coroutineScope {
                 // A season's own extras come with its first page: its episodes and extras show together.
+                val land = deps.watchState.landing()
                 val own = if (start == 0) async { bestEffort("season ${season.id} extras") { client.fetchExtras(season.id) } } else null
                 val page = fetchSeasonEpisodePage(client, show, season, start, AppendPager.PAGE_SIZE)
-                own?.await()?.let { found -> seasonExtras[season.id] = found.map { it.stamped(client, show) } }
+                own?.await()?.let { found -> seasonExtras[season.id] = land(found.map { it.stamped(client, show) }) }
                 page
             }
             else -> {
@@ -733,7 +763,11 @@ class MediaDetailStore(
     }
 
     /** The extras and the related hubs of the screen's item, asked for at once and each empty when its request fails. */
-    private class Supplements(val extras: Deferred<List<MediaItem>>, val related: Deferred<List<MediaHub>>) {
+    private class Supplements(private val extras: Deferred<List<MediaItem>>, private val related: Deferred<List<MediaHub>>, private val land: WatchLanding) {
+        suspend fun extras(stamp: (MediaItem) -> MediaItem): List<MediaItem> = land(extras.await().map(stamp))
+
+        suspend fun related(): List<MediaHub> = related.await().filter { it.items.isNotEmpty() }.map { it.copy(items = land(it.items)) }
+
         fun cancel() {
             extras.cancel()
             related.cancel()
@@ -743,6 +777,7 @@ class MediaDetailStore(
     private fun requestSupplements(client: MediaBackend) = Supplements(
         scope.async(start = CoroutineStart.UNDISPATCHED) { bestEffort("extras") { client.fetchExtras(itemId) }.orEmpty() },
         scope.async(start = CoroutineStart.UNDISPATCHED) { bestEffort("related") { client.fetchRelatedHubs(itemId) }.orEmpty() },
+        deps.watchState.landing(),
     )
 
     /**
@@ -759,10 +794,10 @@ class MediaDetailStore(
             return
         }
         val supplements = requested ?: requestSupplements(client)
-        extras = supplements.extras.await().map { it.stamped(client, loaded) }
+        extras = supplements.extras { it.stamped(client, loaded) }
         extrasLoaded = true
         render()
-        relatedHubs = supplements.related.await().filter { it.items.isNotEmpty() }
+        relatedHubs = supplements.related()
         supplementsLoaded = true
         render()
     }
@@ -785,6 +820,16 @@ class MediaDetailStore(
         pagingToInitialEpisode = false
         val season = seasons[index]
         render()
+        seasonRest?.cancel()
+        if (!deps.tv || offline) return loadSelected(season)
+        // On TV the focus selects: the seasons it only passes load nothing.
+        seasonRest = scope.launch {
+            delay(SEASON_REST_MS)
+            loadSelected(season)
+        }
+    }
+
+    private fun loadSelected(season: MediaItem) {
         val pager = pagers[season.id]
         // Without the server the page fails, to be retried.
         if (pager == null || pager.load == SectionLoad.ERROR) scope.launch { loadFirstPage(season) }
@@ -861,11 +906,10 @@ class MediaDetailStore(
         allEpisodes().firstOrNull { it.id == episodeId }?.let { deps.play(request(deps.watchState.apply(it))) }
     }
 
-    /** Plays the show shuffled; offline it says shuffle needs the server. */
+    /** Plays the show shuffled. */
     fun shuffle() {
         val owner = item ?: return
         if (owner.kind != MediaKind.SHOW) return
-        if (offline) return emit(T.mediaMenu.shuffleNotAvailableOffline)
         val launcher = deps.shuffle ?: return
         if (launching != null) return
         follow(launcher(deps.watchState.apply(owner)))
@@ -927,7 +971,6 @@ class MediaDetailStore(
 
     private fun launchPlay(fromStart: Boolean) {
         val owner = item ?: return
-        val client = client ?: return
         val direct = playTarget()
         // Play on a show plays its next episode as the show's Play; on TV a focused episode plays on its own.
         val showPlay = owner.kind == MediaKind.SHOW && focusedEpisode() == null
@@ -935,6 +978,7 @@ class MediaDetailStore(
             deps.play(request(direct, fromStart, showPlay))
             return
         }
+        val client = client ?: return emit(T.messages.errorLoading(error = T.errors.reasonNotConnected))
         if (owner.kind != MediaKind.SHOW || launching != null) return
         // No episode at hand: the default season's first episode, under the loading dialog while it is fetched.
         follow(
@@ -979,9 +1023,18 @@ class MediaDetailStore(
 
     // Watch state.
 
+    /**
+     * An offline show counts its downloaded episodes, whose own marks its counts and its seasons' hold already: an earlier
+     * mark of the whole show says nothing about them.
+     */
+    private val countsDownloads: Boolean get() = offline && item?.kind == MediaKind.SHOW
+
+    /** The screen's item or a season of it, with the watch state the app knows. */
+    private fun counted(container: MediaItem): MediaItem = if (countsDownloads) container else deps.watchState.apply(container)
+
     /** Marks the item watched or unwatched, the opposite of what it is. */
     fun toggleWatched() {
-        val target = item?.let(deps.watchState::apply) ?: return
+        val target = item?.let(::counted) ?: return
         setWatched(target, !target.isWatched)
     }
 
@@ -989,7 +1042,9 @@ class MediaDetailStore(
         scope.launch {
             val outcome = try {
                 // The mark goes ahead when the screen is left meanwhile: the server takes it and every screen hears of it.
-                withContext(NonCancellable) { deps.watchActions.setWatched(target, watched, offline = offline.takeIf { it }) }
+                withContext(NonCancellable) {
+                    if (offline) deps.watchActions.setDownloadsWatched(listOf(target), watched) else deps.watchActions.setWatched(target, watched)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1010,6 +1065,11 @@ class MediaDetailStore(
         val ours = event.itemId == itemId || itemId in event.parentChain || season || allEpisodes().any { it.id == event.itemId }
         if (!ours) return
         render()
+        offlineSource?.let { source ->
+            // The show's counts and its next episode are the downloads'.
+            if (event.changeType != WatchStateChangeType.PROGRESS_UPDATE || event.isNowWatched == true) readDownloads(source)
+            return
+        }
         if (event.changeType == WatchStateChangeType.PROGRESS_UPDATE) {
             // Progress the server took for an item no longer playing: that playback's last report.
             if (event.serverAcknowledged && deps.playingKey.value != event.globalKey) reload()
@@ -1041,10 +1101,11 @@ class MediaDetailStore(
         if (offline) return
         val fetch = ++itemFetchesSent
         scope.launch {
-            val fresh = bestEffort("refresh") { client.fetchItemWithOnDeck(itemId) } ?: return@launch
+            val land = deps.watchState.landing()
+            val fresh = bestEffort("refresh") { client.fetchItemWithOnDeck(itemId, backgroundRefresh = true) } ?: return@launch
             if (!showsItemFetch(fetch)) return@launch
-            fresh.item?.let { item = it.stamped(client) }
-            onDeck = fresh.onDeckEpisode?.stamped(client)
+            fresh.item?.let { item = land.one(it.stamped(client)) }
+            onDeck = fresh.onDeckEpisode?.let { land.one(it.stamped(client)) }
             if (onDeck == null) selectedKey()?.let(pagers::get)?.let { ensureFallbackOnDeck(it.items) }
             render()
         }
@@ -1066,14 +1127,15 @@ class MediaDetailStore(
             relatedHubs.any { hub -> hub.items.any { it.id == itemId } } || onDeck?.id == itemId
         if (!held) return
         scope.launch {
+            val land = deps.watchState.landing()
             val fetched = bestEffort("refresh of $itemId") { client.fetchItem(itemId) } ?: return@launch
-            val swap = { list: List<MediaItem> -> list.map { if (it.id == itemId) fetched.stamped(client, it) else it } }
+            val swap = { list: List<MediaItem> -> list.map { if (it.id == itemId) land.one(fetched.stamped(client, it)) else it } }
             allSeasons = swap(allSeasons)
             for (pager in pagers.values) pager.update(swap)
             extras = swap(extras)
             for (entry in seasonExtras.entries) entry.setValue(swap(entry.value))
             relatedHubs = relatedHubs.map { hub -> hub.copy(items = swap(hub.items)) }
-            onDeck = onDeck?.let { if (it.id == itemId) fetched.stamped(client, it) else it }
+            onDeck = onDeck?.let { swap(listOf(it)).single() }
             render()
         }
     }
@@ -1083,8 +1145,9 @@ class MediaDetailStore(
         val show = item ?: return
         val client = client ?: return
         scope.launch {
+            val land = deps.watchState.landing()
             val children = bestEffort("seasons") { client.fetchChildren(show.id).filter { it.kind == MediaKind.SEASON } } ?: return@launch
-            replaceSeasons(children.map { it.stamped(client, show) })
+            replaceSeasons(land(children.map { it.stamped(client, show) }))
             render()
         }
     }
@@ -1124,20 +1187,21 @@ class MediaDetailStore(
             // What the server took of a playback that ended is read once its last reports are in.
             deps.awaitPlaybackReports()
             val watermark = deps.watchState.observationWatermark
+            val land = deps.watchState.landing()
             val fetch = ++itemFetchesSent
-            val fresh = bestEffort("reload") { client.fetchItemWithOnDeck(itemId) } ?: return@launch
+            val fresh = bestEffort("reload") { client.fetchItemWithOnDeck(itemId, backgroundRefresh = true) } ?: return@launch
             val freshSeasons = if (shown.kind == MediaKind.SHOW && allSeasons.isNotEmpty()) {
                 bestEffort("seasons") { client.fetchChildren(shown.id).filter { it.kind == MediaKind.SEASON }.map { it.stamped(client, shown) } }
             } else {
                 null
             }
-            val freshItem = fresh.item?.stamped(client)
-            val freshOnDeck = fresh.onDeckEpisode?.stamped(client)
+            val freshItem = fresh.item?.let { land.one(it.stamped(client)) }
+            val freshOnDeck = fresh.onDeckEpisode?.let { land.one(it.stamped(client)) }
             if (showsItemFetch(fetch)) {
                 freshItem?.let { item = it }
                 onDeck = freshOnDeck
             }
-            freshSeasons?.let(::replaceSeasons)
+            freshSeasons?.let { replaceSeasons(land(it)) }
             val freshRows = pagers.entries.toList().flatMap { (key, pager) ->
                 val listed = key == FLAT_KEY || seasons.any { it.id == key }
                 if (listed && pager.load == SectionLoad.CONTENT && pager.refresh()) pager.items else emptyList()
@@ -1186,12 +1250,13 @@ class MediaDetailStore(
         render()
     }
 
-    /** Lists the downloads left of the offline show. */
+    /** Reads the offline show again, with its downloads as they are now. */
     private fun readDownloads(source: OfflineDetailSource) {
         val show = item?.takeIf { it.kind == MediaKind.SHOW } ?: return
         reloadJob?.cancel()
         reloadJob = scope.launch {
             onDeck = bestEffort("offline on deck") { source.onDeck(show) }
+            item = bestEffort("offline show") { source.metadata(route.serverId, show.id) } ?: show
             replaceSeasons(source.seasons(show))
             pagers.values.toList().forEach { it.refresh() }
             render()
@@ -1200,12 +1265,21 @@ class MediaDetailStore(
 
     // Navigation.
 
-    /** The actor screen of cast member [index]; null without a person id. */
-    fun castRoute(index: Int): Route.Person? {
-        val role = item?.let(::castOf)?.getOrNull(index) ?: return null
-        val id = role.id?.takeIf { it.isNotBlank() } ?: return null
-        return Route.Person(route.serverId, id, role.tag, role.thumbPath, role.role)
+    /**
+     * The page of a cast member's or a director's [credit] (its own role line), asked as the cast card or the name is
+     * drawn (without one it is plain); null without a person id, and while the server can't be used ([peopleOpen]).
+     */
+    fun personRoute(credit: MediaRole): Route.Person? {
+        if (!peopleOpen) return null
+        val id = credit.id?.takeIf { it.isNotBlank() } ?: return null
+        return Route.Person(route.serverId, id, credit.tag, credit.thumbPath, credit.role)
     }
+
+    /**
+     * A person's page reads the server: it opens only while the server is registered, answers and is the profile's
+     * (a download's server may be none of these). The cast and the directors are plain otherwise.
+     */
+    private val peopleOpen: Boolean get() = client != null && deps.serverUsable(route.serverId)
 
     /** [item]'s cast as it shows: actors without a name are skipped. */
     private fun castOf(item: MediaItem) = item.roles.orEmpty().filter { it.tag.isNotBlank() }
@@ -1225,6 +1299,9 @@ class MediaDetailStore(
     /** The related hub [hubId] (a [HubUi.id]) without the removed items, for its View all's store. */
     fun relatedHub(hubId: String): MediaHub? =
         relatedHubs.firstOrNull { hubKey(it.serverId, it.id) == hubId }?.let { it.copy(items = removed.shown(it.items)) }
+
+    /** Where this detail's menus open: on its show's own screen, so they offer no Go to series to it. */
+    fun menuPlace(): MenuPlace = MenuPlace(seriesId = seriesId(), offline = offline)
 
     /** The item as it shows now, for its ⋮ menu; null until it loads and offline (no menu there). */
     fun menuItem(): MediaItem? = item?.takeIf { !offline }?.let(deps.watchState::apply)
@@ -1324,9 +1401,10 @@ class MediaDetailStore(
             )
             return
         }
-        val shown = deps.watchState.apply(raw)
+        val shown = counted(raw)
         val client = client
         val options = deps.cardOptions()
+        val people = peopleOpen
         val pager = selectedKey()?.let(pagers::get)
         val episodes = pager?.items?.let(deps.watchState::applyAll).orEmpty()
         val target = playTarget()
@@ -1340,9 +1418,10 @@ class MediaDetailStore(
         scheduleTrackProbe(target)
         val onDeckId = nextUp()?.id
         val rows = mutableState.value.episodes?.rows?.takeIf { sameRows } ?: episodes.map { episodeRow(it, shown, options, onDeckId) }
-        val tabs = if (shown.kind == MediaKind.SHOW && !flattened) seasons.map { seasonTab(deps.watchState.apply(it), options) } else emptyList()
+        val tabs = if (shown.kind == MediaKind.SHOW && !flattened) seasons.map { seasonTab(counted(it), options) } else emptyList()
         val playable = shown.kind == MediaKind.MOVIE || shown.kind == MediaKind.EPISODE
-        val versions = shown.mediaVersions.orEmpty().takeIf { it.size > 1 && playable }.orEmpty()
+        // Offline the downloaded version alone plays, and shuffling is the server's.
+        val versions = shown.mediaVersions.orEmpty().takeIf { it.size > 1 && playable && !offline }.orEmpty()
         if (versions.isNotEmpty()) lookUpSavedVersion(shown)
         val version = savedVersions[shown.globalKey] ?: 0
         val transcodes = playable && !offline && client?.capabilities?.videoTranscoding == true
@@ -1369,7 +1448,7 @@ class MediaDetailStore(
                 qualities = qualities.takeIf { transcodes }.orEmpty().map { it.label },
                 quality = qualities.indexOfFirst { it.selected },
                 trailer = primaryTrailer(shown, removed.shown(extras)) != null,
-                shuffle = hasEpisodes && deps.shuffle != null,
+                shuffle = hasEpisodes && deps.shuffle != null && !offline,
                 watched = shown.isWatched,
                 canMarkWatched = shown.serverId != null,
                 more = !offline,
@@ -1391,12 +1470,13 @@ class MediaDetailStore(
                 )
             },
             cast = castOf(shown).map { role ->
-                CastUi(role.id, role.tag, role.role, art(role.thumbPath, ImageKind.SQUARE))
+                CastUi(role.id, role.tag, role.role, art(role.thumbPath, ImageKind.SQUARE), credit = role.takeIf { people })
             },
             extras = shownExtras().map { it.toCardUi(client, options) },
             related = related(),
-            info = infoRows(shown),
-            ready = fullyLoaded && !downloadPending && supplementsLoaded && episodesSettled,
+            info = infoRows(shown, people),
+            ready = fullyLoaded && !downloadPending && (!hasEpisodes || episodesArrived) && if (shown.kind == MediaKind.SHOW) extrasLoaded else supplementsLoaded,
+            relatedPending = !supplementsLoaded,
             actionsReady = actionsArrived,
             episodesPending = hasEpisodes && !episodesArrived,
             tracks = tracks,
@@ -1574,12 +1654,20 @@ class MediaDetailStore(
         shown.durationMs?.takeIf { it > 0 && shown.kind != MediaKind.SHOW }?.let(::formatDurationTextual),
     )
 
-    private fun infoRows(shown: MediaItem): List<InfoRowUi> {
-        val directors = shown.directors.orEmpty()
+    /** The studio, the directors (names that open their pages while [people]) and the rating. */
+    private fun infoRows(shown: MediaItem, people: Boolean): List<InfoRowUi> {
+        val directors = shown.directors.orEmpty().filter { it.tag.isNotBlank() }
+        val links = if (people) directors.map { InfoLinkUi(it.tag, it) } else emptyList()
         return listOfNotNull(
             shown.studio?.takeIf { it.isNotBlank() }?.let { InfoRowUi(T.discover.studio, it) },
-            directors.takeIf { it.isNotEmpty() }?.let { InfoRowUi(if (it.size > 1) T.discover.directors else T.discover.director, it.joinToString(T.detail.listSeparator)) },
-            formatContentRating(shown.contentRating).takeIf { it.isNotEmpty() }?.let { InfoRowUi(T.discover.rating, it) },
+            directors.takeIf { it.isNotEmpty() }?.let {
+                InfoRowUi(
+                    if (it.size > 1) T.discover.directors else T.discover.director,
+                    it.joinToString(T.detail.listSeparator) { director -> director.tag },
+                    links.takeIf { links.any { link -> !link.credit.id.isNullOrBlank() } }.orEmpty(),
+                )
+            },
+            formatContentRating(shown.contentRating).takeIf { it.isNotEmpty() }?.let { InfoRowUi(T.libraries.filterCategories.contentRating, it) },
         )
     }
 
@@ -1597,6 +1685,9 @@ class MediaDetailStore(
         val TRACK_PROBE_DELAY = 350.milliseconds
         private const val FLAT_KEY = "\u0000flat"
         private const val TAG = "MediaDetail"
+
+        /** How long a season stays chosen on TV before it loads. */
+        private const val SEASON_REST_MS = 150L
     }
 }
 

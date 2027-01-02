@@ -73,7 +73,7 @@ enum class LibrariesLoad {
     /** The list failed with nothing selected: the error with Retry. */
     ERROR,
 
-    /** No server has libraries: "No libraries found". */
+    /** No server has libraries: [LibrariesUiState.noLibraries]. */
     NO_LIBRARIES,
 
     /** Every library is hidden: "All libraries are hidden" with Manage libraries. */
@@ -86,6 +86,8 @@ enum class LibrariesLoad {
 data class LibrariesUiState(
     val load: LibrariesLoad = LibrariesLoad.LOADING,
     val error: String? = null,
+    /** What [LibrariesLoad.NO_LIBRARIES] says: "No libraries found", or which servers' sign-in expired. */
+    val noLibraries: String = T.libraries.noLibrariesFound,
     /** Every library, in the profile's order. */
     val libraries: List<MediaLibrary> = emptyList(),
     val hiddenKeys: Set<String> = emptySet(),
@@ -123,6 +125,7 @@ data class LibrariesUiState(
  * @param menu the item and playlist menus a card's long press opens; null where none is wired.
  * @param canAdminister the user may run a library's admin actions: owner or admin of its server, not a non-admin Plex
  *   Home profile.
+ * @param sessionExpired the names of the servers whose sign-in expired, which the screen names when it has no library.
  * @param notify shows a snackbar (an error's in the error style).
  * @param titledBackdrops the horizontal images with the title in them and [wantTitled] what looks them up, as
  *   [CardOptions] has them.
@@ -131,6 +134,10 @@ class LibrariesScreenStore(
     private val libraries: LibrariesStore,
     private val hidden: HiddenLibrariesStore,
     private val prefs: LibraryPrefs,
+    /** The profile whose screen this is: its choices are saved as that profile's (null: the active one's). */
+    private val profileId: String? = null,
+    /** The profile active now: the shared order takes no change of [profileId]'s once another is. */
+    private val activeProfileId: () -> String? = { profileId },
     private val settings: DeviceSettingsRepository,
     private val clientFor: (MediaLibrary) -> MediaBackend?,
     private val libraryEvents: Flow<LibraryChangeEvent>,
@@ -145,6 +152,7 @@ class LibrariesScreenStore(
     private val playback: LibraryPlayback?,
     private val menu: MediaMenu?,
     private val canAdminister: (MediaLibrary) -> Boolean,
+    sessionExpired: Flow<List<String>>,
     private val notify: (text: String, isError: Boolean) -> Unit,
     parentScope: CoroutineScope,
     titledBackdrops: Flow<Map<String, String>> = flowOf(emptyMap()),
@@ -172,8 +180,8 @@ class LibrariesScreenStore(
 
     init {
         scope.launch {
-            combine(libraries.state, hidden.state, settings.observe(AppSettings.groupLibrariesByServer)) { list, hiddenState, group ->
-                Snapshot(list.libraries, list.listedServerIds, list.loadState, list.errorMessage, hiddenState.hiddenLibraryKeys, hiddenState.isInitialized, group)
+            combine(libraries.state, hidden.state, settings.observe(AppSettings.groupLibrariesByServer), sessionExpired) { list, hiddenState, group, expired ->
+                Snapshot(list.libraries, list.listedServerIds, list.loadState, list.errorMessage, hiddenState.hiddenLibraryKeys, hiddenState.isInitialized, group, expired)
             }.collect(::onLibraries)
         }
         scope.launch {
@@ -196,6 +204,7 @@ class LibrariesScreenStore(
         val hidden: Set<String>,
         val hiddenReady: Boolean,
         val groupByServer: Boolean,
+        val sessionExpired: List<String>,
     )
 
     private fun onLibraries(snapshot: Snapshot) {
@@ -209,14 +218,20 @@ class LibrariesScreenStore(
         val load = when {
             selected != null -> LibrariesLoad.CONTENT
             snapshot.load == LibrariesLoadState.ERROR -> LibrariesLoad.ERROR
-            snapshot.load != LibrariesLoadState.LOADED || !snapshot.hiddenReady -> LibrariesLoad.LOADING
+            snapshot.load != LibrariesLoadState.LOADED -> LibrariesLoad.LOADING
             snapshot.libraries.isEmpty() -> LibrariesLoad.NO_LIBRARIES
+            !snapshot.hiddenReady -> LibrariesLoad.LOADING
             visible.isEmpty() -> LibrariesLoad.ALL_HIDDEN
             else -> LibrariesLoad.LOADING
         }
         mutableState.value = state.copy(
             load = load,
             error = snapshot.error,
+            noLibraries = when (snapshot.sessionExpired.size) {
+                0 -> T.libraries.noLibrariesFound
+                1 -> T.libraries.sessionExpiredOne(snapshot.sessionExpired.single())
+                else -> T.libraries.sessionExpiredMany(snapshot.sessionExpired.joinToString(T.detail.listSeparator))
+            },
             libraries = snapshot.libraries,
             hiddenKeys = snapshot.hidden,
             entries = libraryListEntries(visible, snapshot.groupByServer),
@@ -277,7 +292,7 @@ class LibrariesScreenStore(
         )
         activate(carried)
         scope.launch {
-            prefs.setSelectedLibraryKey(globalKey)
+            prefs.setSelectedLibraryKey(globalKey, profileId)
             if (mutableState.value.selected?.globalKey != globalKey) return@launch
             val saved = LibraryTab.of(prefs.tab(globalKey))
             val current = mutableState.value
@@ -298,7 +313,7 @@ class LibrariesScreenStore(
             mutableState.value = state.copy(tab = tab)
             activate(tab)
         }
-        scope.launch { prefs.setTab(library.globalKey, tab.key) }
+        scope.launch { prefs.setTab(library.globalKey, tab.key, profileId) }
     }
 
     private fun activate(tab: LibraryTab) {
@@ -327,7 +342,7 @@ class LibrariesScreenStore(
         )
         val store = when (tab) {
             LibraryTab.RECOMMENDED -> LibraryRecommendedStore(context, scope)
-            LibraryTab.BROWSE -> LibraryBrowseStore(context, scope, prefs, canGroupByFolders(library)).also { browse ->
+            LibraryTab.BROWSE -> LibraryBrowseStore(context, scope, prefs, canGroupByFolders(library), profileId).also { browse ->
                 browseFilters = scope.launch {
                     browse.state.collect { browseState ->
                         val active = browseState.filtersActive
@@ -395,8 +410,8 @@ class LibrariesScreenStore(
             genre?.let { FilterValueNames.remember(server, library.globalKey, MediaFilterField.GENRE, filterValue, it.title) }
         }
         scope.launch {
-            prefs.setFilters(listOf(LibraryFilter(MediaFilterField.GENRE, listOf(filterValue))), library.globalKey)
-            prefs.setGrouping(library.globalKey, defaultBrowseGrouping(library, canGroupByFolders(library)).key)
+            prefs.setFilters(listOf(LibraryFilter(MediaFilterField.GENRE, listOf(filterValue))), library.globalKey, profileId)
+            prefs.setGrouping(library.globalKey, defaultBrowseGrouping(library, canGroupByFolders(library)).key, profileId)
             if (mutableState.value.selected?.globalKey != library.globalKey) return@launch
             tabStores[LibraryTab.BROWSE]?.reload()
             selectTab(LibraryTab.BROWSE)
@@ -409,10 +424,10 @@ class LibrariesScreenStore(
      */
     fun setHidden(globalKey: String, hide: Boolean) {
         scope.launch {
-            if (hide) hidden.hideLibrary(globalKey) else hidden.unhideLibrary(globalKey)
+            val hiddenKeys = hidden.setLibraryHidden(globalKey, hide, profileId)
             val state = mutableState.value
             if (!hide || state.selected?.globalKey != globalKey) return@launch
-            val first = state.libraries.firstOrNull { it.globalKey !in hidden.hiddenLibraryKeys }
+            val first = state.libraries.firstOrNull { it.globalKey !in hiddenKeys }
             if (first != null) return@launch selectLibrary(first.globalKey)
             deselect()
             mutableState.update { it.copy(load = LibrariesLoad.ALL_HIDDEN) }
@@ -428,7 +443,12 @@ class LibrariesScreenStore(
         val from = order.indexOfFirst { it.globalKey == globalKey }
         if (from < 0 || toIndex !in order.indices || toIndex == from) return
         val moved = order.toMutableList().apply { add(toIndex, removeAt(from)) }
-        scope.launch { libraries.updateLibraryOrder(reconcileLibraryOrder(moved, libraries.libraries)) }
+        scope.launch { libraries.updateLibraryOrder(reconcileLibraryOrder(moved, libraries.libraries), profileId, ::checkCurrent) }
+    }
+
+    /** Stops a change of the shared order once another profile than the screen's is active. */
+    private fun checkCurrent() {
+        if (activeProfileId() != profileId) throw CancellationException("another profile is active")
     }
 
     /** The admin actions Manage libraries' ⋮ offers for [library]: none unless the user administers its server. */

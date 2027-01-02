@@ -4,7 +4,9 @@ import Network
 /// A test server behind a proxy of the test's own on the loopback, for what the real server won't do on cue: hold a
 /// request until the test lets it through (`hold`, `release`) or for a time of the proxy's own (`delay`), answer a
 /// request 404 (`respondNotFound`) or 204 without passing it on (`respondNoContent`: a deletion that deletes nothing),
-/// send a request to another path (`redirect`) or change what its JSON answers say (`rewriteJSON`). The app under test
+/// ask for a password (`requireAuthorization`),
+/// send a request to another path (`redirect`), change what it asks (`rewriteQuery`) or what its JSON answers say
+/// (`rewriteJSON`). The app under test
 /// signs in through `url` (`--dev-server <kind>=<user>:<password>@<url>`, `server(for:)`): the simulator's apps and the
 /// Mac's share the test runner's loopback, and so does the system's background download daemon.
 ///
@@ -36,7 +38,9 @@ final class ServerProxy: @unchecked Sendable {
     private var held: [(path: String, resume: () -> Void)] = []
     private var requests: [String] = []
     private var redirects: [(fragment: String, replacement: String)] = []
+    private var queryRewrites: [(path: String, parameter: String, replacement: String)] = []
     private var rewrites: [(pattern: NSRegularExpression, template: String)] = []
+    private var authorization: String?
 
     /// Starts a proxy in front of `upstream` (`http://<host>:<port>`); nil when the loopback refuses a listener.
     init?(upstream: URL) {
@@ -106,6 +110,11 @@ final class ServerProxy: @unchecked Sendable {
         queue.sync { rules.append(Rule(fragment: path, action: .delay(seconds), narrows: false, exact: true)) }
     }
 
+    /// Lets every request through `seconds` after it arrives, from now until `clearRules`: a slow server.
+    func delayAll(by seconds: TimeInterval) {
+        queue.sync { rules.append(Rule(fragment: "/", action: .delay(seconds), narrows: false)) }
+    }
+
     /// Answers every request (of `method` alone, where given) whose path contains `fragment` with a 404, from now until
     /// `clearRules`.
     func respondNotFound(method: String? = nil, pathContaining fragment: String) {
@@ -130,12 +139,24 @@ final class ServerProxy: @unchecked Sendable {
         queue.sync { redirects.append((fragment, replacement)) }
     }
 
+    /// Asks the server with `replacement` in place of `parameter` (`Limit=200`) in every request whose path is `path`,
+    /// from now until `clearRules`.
+    func rewriteQuery(path: String, _ parameter: String, to replacement: String) {
+        queue.sync { queryRewrites.append((path, parameter, replacement)) }
+    }
+
     /// Replaces each match of `pattern` in every JSON answer's body with `template` (`NSRegularExpression`'s: `$1` its
     /// first group), from now until `clearRules`. Requests go as HTTP/1.0 without compression meanwhile, so each answer
     /// comes plain and whole, ended by the server closing its connection.
     func rewriteJSON(_ pattern: String, with template: String) throws {
         let expression = try NSRegularExpression(pattern: pattern)
         queue.sync { rewrites.append((expression, template)) }
+    }
+
+    /// Answers every request whose head doesn't carry `Authorization: <value>` with a 401 asking for Basic credentials,
+    /// passing none of them on, from now until `clearRules`: a server behind a password.
+    func requireAuthorization(_ value: String) {
+        queue.sync { authorization = value }
     }
 
     /// Lets the held requests through, and the later ones the holds would have taken.
@@ -162,7 +183,9 @@ final class ServerProxy: @unchecked Sendable {
         queue.sync {
             rules.removeAll()
             redirects.removeAll()
+            queryRewrites.removeAll()
             rewrites.removeAll()
+            authorization = nil
             resumeHeld()
         }
     }
@@ -242,11 +265,25 @@ final class ServerProxy: @unchecked Sendable {
         if let redirect = redirects.first(where: { path.contains($0.fragment) }), let range = target.range(of: redirect.fragment) {
             target.replaceSubrange(range, with: redirect.replacement)
         }
+        for rewrite in queryRewrites where rewrite.path == path {
+            target = target.replacingOccurrences(of: rewrite.parameter, with: rewrite.replacement)
+        }
         let rewriting = !rewrites.isEmpty
+        // The proxy's own password stays with it.
         let dropped = ["connection", "keep-alive", "proxy-connection"] + (rewriting ? ["accept-encoding"] : [])
+            + (authorization != nil ? ["authorization"] : [])
         let headers = lines.dropFirst().filter { line in !dropped.contains(line.prefix { $0 != ":" }.lowercased()) }
         let requestLine = "\(start[0]) \(target) \(rewriting ? "HTTP/1.0" : start[2])"
         let request = Data(([requestLine] + headers + ["Connection: close", "", ""]).joined(separator: "\r\n").utf8) + rest
+        if let authorization, !lines.dropFirst().contains(where: { line in
+            line.prefix { $0 != ":" }.lowercased() == "authorization"
+                && line.drop { $0 != ":" }.dropFirst().trimmingCharacters(in: .whitespaces) == authorization
+        }) {
+            let answer = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"media\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            return client.send(content: Data(answer.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                client.cancel()
+            })
+        }
         let matched = action(for: path, method: String(start[0]))
         switch matched {
         case .notFound, .noContent:

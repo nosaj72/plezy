@@ -26,7 +26,8 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.draw.drawBehind
+import com.edde746.plezy.ui.components.sliderFocusHalo
 import androidx.compose.ui.unit.LayoutDirection
 import kotlin.math.roundToLong
 import androidx.compose.foundation.background
@@ -41,6 +42,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import dev.edde746.focus.isFocusVisible
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.rememberScrollState
@@ -56,7 +59,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -117,6 +123,7 @@ import com.edde746.plezy.ui.focus.StayInViewSpec
 import com.edde746.plezy.ui.focus.focusReach
 import com.edde746.plezy.ui.icons.PlezyIcons
 import com.edde746.plezy.ui.probe.layoutProbe
+import com.edde746.plezy.ui.settings.SettingSymbols
 import com.edde746.plezy.ui.theme.LocalPlezyDimens
 import com.edde746.plezy.ui.theme.PlezyColors
 import com.edde746.plezy.ui.theme.contentDirection
@@ -154,6 +161,7 @@ internal fun PlayerMenuSheet(
     if (visible) pages.show(menu, state) else pages.forget()
     val title = pages.title
     val queueTab = remember(menu) { mutableStateOf(state.chapters.isEmpty()) }
+    val desktop = LocalWindowLayout.current.formFactor == FormFactor.DESKTOP
     val tabs = menu == PlayerMenu.CONTENT_STRIP && state.chapters.isNotEmpty() && state.queue.isNotEmpty()
     // A page shows a back button beside its title on every device, as the library sheets' pages do; Back does the same.
     val pageHeader = menu.back != null
@@ -170,7 +178,10 @@ internal fun PlayerMenuSheet(
         modifier = Modifier
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown) onActivity()
-                false
+                // The desktop's Space plays and pauses as it does without the page, but where it types.
+                val pauses = desktop && event.key == Key.Spacebar && menu != PlayerMenu.SUBTITLE_SEARCH
+                if (pauses && event.type == KeyEventType.KeyDown) onCommand(PlayerCommand.TogglePause)
+                pauses
             }
             .onKeyEvent(onKey),
         // The room's session sheet heads its pages itself.
@@ -190,7 +201,9 @@ internal fun PlayerMenuSheet(
         CompositionLocalProvider(LocalMovedBarButtons provides moved, LocalPictureInPictureHost provides pip, LocalPictureInPictureFailed provides pipFailed) {
             // The sheet focuses the menu it opens with; one that follows in it takes focus here, in the sheet's composition.
             FocusOnChange(menu, initial, onOpen = false)
-            PlayerMenuContent(menu, state, initial, pages, queueTab.value, onCommand, Modifier.weight(1f, fill = false))
+            // Without chapters, or once they go with the video that had them, the page is the queue's.
+            val queueShown = queueTab.value || state.chapters.isEmpty() && state.queue.isNotEmpty()
+            PlayerMenuContent(menu, state, initial, pages, queueShown, onCommand, Modifier.weight(1f, fill = false))
         }
     }
 }
@@ -421,7 +434,7 @@ private fun PlayerMenuContent(
                 ChoiceList(outputs, state.selectedEntry, initial, onCommand, modifier, contentLabels = true)
             }
         }
-        PlayerMenu.VIDEO_FIT, PlayerMenu.ZOOM, PlayerMenu.AUDIO_CHANNELS, PlayerMenu.DOLBY_VISION_CONVERSION, PlayerMenu.HTTP_STATUS -> ChoiceList(
+        PlayerMenu.VIDEO_FIT, PlayerMenu.ZOOM, PlayerMenu.AUDIO_CHANNELS, PlayerMenu.CENTER_BOOST, PlayerMenu.DOLBY_VISION_CONVERSION, PlayerMenu.HTTP_STATUS -> ChoiceList(
             state.openOption?.choices.orEmpty(),
             state.selectedEntry,
             initial,
@@ -453,9 +466,9 @@ private fun PlayerMenuContent(
 }
 
 /**
- * The chapters and the queue of the page with both tabs: both lists measured and only [queueTab]'s placed, so the page
- * is as tall as the taller list whichever tab shows and a tab never resizes the sheet. The other list, never placed,
- * draws nothing and takes no touch or focus.
+ * The chapters and the queue of the page with both tabs: both lists measured (what fits of them) and only [queueTab]'s
+ * placed, so the page is as tall as the taller list whichever tab shows and a tab never resizes the sheet. The other
+ * list, never placed, draws nothing and takes no touch or focus.
  */
 @Composable
 private fun StripPages(queueTab: Boolean, modifier: Modifier, chapters: @Composable () -> Unit, queue: @Composable () -> Unit) {
@@ -564,6 +577,7 @@ private val PlayerOptionId.icon
         PlayerOptionId.AUDIO_OUTPUT -> PlezyIcons.Speaker
         PlayerOptionId.AUDIO_NORMALIZATION -> PlezyIcons.GraphicEq
         PlayerOptionId.AUDIO_CHANNELS -> PlezyIcons.SurroundSound
+        PlayerOptionId.CENTER_BOOST -> SettingSymbols.RecordVoiceOver
         PlayerOptionId.SPEED -> PlezyIcons.Speed
         PlayerOptionId.VERSIONS -> PlezyIcons.VideoLibrary
         PlayerOptionId.HDR, PlayerOptionId.HDR_TONE_MAPPING -> PlezyIcons.LightMode
@@ -838,14 +852,31 @@ private fun TrackList(
     modifier: Modifier,
     footer: @Composable () -> Unit,
 ) {
-    val selected = if (focusSelected) tracks.indexOfFirst { it.selected } else -1
+    val picked = tracks.indexOfFirst { it.selected }
+    val selected = if (focusSelected) picked else -1
+    // The tracks go while the next video opens, and the focus a track had goes to the entries after them: it comes back
+    // to the selected track once they return, unless a key has moved it on meanwhile.
+    val onTrack = remember { booleanArrayOf(false) }
+    val pickedRow = remember { FocusRequester() }
+    var regain by remember { mutableStateOf(false) }
+    LaunchedEffect(tracks.isEmpty()) { if (tracks.isEmpty() && onTrack[0]) regain = true }
+    LaunchedEffect(regain, picked) {
+        if (!regain || picked < 0) return@LaunchedEffect
+        // The rows are laid out by the next frame.
+        withFrameNanos { }
+        pickedRow.requestFocus()
+        regain = false
+    }
     CentredList(
         tracks.size,
         selected,
-        modifier,
+        modifier.onPreviewKeyEvent {
+            if (regain && it.type == KeyEventType.KeyDown) regain = false
+            false
+        },
         footer = {
             HorizontalDivider(Modifier.padding(vertical = 6.dp), color = PlezyColors.Hairline)
-            footer()
+            Column(Modifier.fillMaxWidth().onFocusChanged { if (it.hasFocus) onTrack[0] = false }) { footer() }
         },
     ) { index, rowModifier ->
         val track = tracks[index]
@@ -856,6 +887,8 @@ private fun TrackList(
             track.label,
             onClick = { onCommand(select(track)) },
             modifier = rowModifier.menuItem(index, index == selected, initial)
+                .then(if (index == picked) Modifier.focusRequester(pickedRow) else Modifier)
+                .onFocusChanged { if (it.isFocused) onTrack[0] = true }
                 .then(if (secondAction != null) Modifier.menuGestures(toggleSecond) else Modifier),
             selected = track.selected,
             detail = track.detail,
@@ -1068,9 +1101,9 @@ private fun CustomSpeedControl(speed: SpeedControl, initial: FocusRequester, onC
 }
 
 /**
- * A page's slider (a delay's, the custom speed's): a 3 dp line under a round knob (12 dp, 18 dp with focus). With
- * focus, D-pad or arrow left and right step it ([onStep], up to the right in a left-to-right layout). Screen readers
- * name it by [label] and read [valueLabel].
+ * A page's slider (a delay's, the custom speed's): a 3 dp line under a round knob ([StepKnob]). With focus, D-pad or
+ * arrow left and right step it ([onStep], up to the right in a left-to-right layout). Screen readers name it by [label]
+ * and read [valueLabel].
  */
 @Composable
 private fun StepSlider(
@@ -1095,7 +1128,7 @@ private fun StepSlider(
         onValueChange = onValueChange,
         onValueChangeFinished = onValueChangeFinished,
         interactionSource = interactions,
-        thumb = { SliderDefaults.Thumb(interactions, colors = colors, thumbSize = if (focused) DpSize(18.dp, 18.dp) else DpSize(12.dp, 12.dp)) },
+        thumb = { StepKnob(focused && isFocusVisible()) },
         track = { state -> SliderDefaults.Track(state, Modifier.height(3.dp), colors = colors, drawStopIndicator = null, thumbTrackGapSize = 0.dp) },
         modifier = modifier
             .fillMaxWidth()
@@ -1115,6 +1148,23 @@ private fun StepSlider(
             },
     )
 }
+
+/**
+ * [StepSlider]'s knob: 12 dp, and with focus 18 dp in a halo, as the timeline's thumb shows it. It lays out at 12 dp
+ * either way, so the line keeps its length and the row its height.
+ */
+@Composable
+private fun StepKnob(focused: Boolean) {
+    val color = PlezyColors.Text
+    Spacer(
+        Modifier.size(StepKnobSize).sliderFocusHalo(focused, color, StepKnobFocused + 12.dp).drawBehind {
+            drawCircle(color, radius = (if (focused) StepKnobFocused else StepKnobSize).toPx() / 2)
+        },
+    )
+}
+
+private val StepKnobSize = 12.dp
+private val StepKnobFocused = 18.dp
 
 /** A held − or + steps the delay by this much, every [RepeatMillis]. */
 internal const val RepeatSeconds = 1.0

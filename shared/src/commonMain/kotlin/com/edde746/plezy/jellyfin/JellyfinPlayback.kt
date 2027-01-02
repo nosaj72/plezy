@@ -73,8 +73,6 @@ internal class JellyfinPlayback(
     private val fetchItemFreshCacheFirst: suspend (String) -> MediaItem?,
     /** The cached detail row only, never the network (offline). */
     private val cachedItem: suspend (String) -> MediaItem?,
-    /** Downloads a trickplay sheet into the image cache ahead of the scrub; null leaves prefetching off. */
-    private val warmImage: ((String) -> Unit)? = null,
 ) {
     private val connection get() = core.connection
     private val capabilities get() = ServerCapabilities.forBackend(core.dialect.backend)
@@ -184,7 +182,7 @@ internal class JellyfinPlayback(
             }
         }
         val manifest = mediaSource.trickplayByWidth?.takeIf { it.isNotEmpty() } ?: return null
-        return JellyfinTrickplay.create(manifest, warm = warmImage) { width, sheet -> trickplaySheetUrl(itemId, width, sheet, mediaSource.mediaSourceId) }
+        return JellyfinTrickplay.create(manifest) { width, sheet -> trickplaySheetUrl(itemId, width, sheet, mediaSource.mediaSourceId) }
     }
 
     /**
@@ -261,7 +259,8 @@ internal class JellyfinPlayback(
         val audioPreset = options.audioQualityPreset ?: AudioQualityPreset.ORIGINAL
         val wantsOriginal = if (isTrack) audioPreset.isOriginal else preset.isOriginal
         val sourceCodec = bundle.selectedSource.objects("MediaStreams").firstOrNull { it.str("Type").equals("Video", ignoreCase = true) }?.str("Codec")
-        val sourceCodecRefused = !isTrack && core.codecs.refuses(sourceCodec)
+        val codecs = core.codecs()
+        val sourceCodecRefused = !isTrack && codecs.refuses(sourceCodec)
         val transcodes = !wantsOriginal || options.forceTranscode || sourceCodecRefused
         val requestedAudioStreamId = if (options.selectedAudioStreamId == null) {
             options.preferredAudioTrack?.let { findSourceAudioTrackForIntent(it, mediaInfo.audioTracks)?.id }
@@ -293,6 +292,7 @@ internal class JellyfinPlayback(
                 enableDirectStream = if (options.forceTranscode) false else null,
                 audioProfile = isTrack,
                 maxResolution = maxResolution,
+                codecs = codecs,
             )
             chosenSource = selectNegotiatedSource(negotiation.array("MediaSources"), bundle.selectedSourceId)
         } catch (e: CancellationException) {
@@ -446,6 +446,7 @@ internal class JellyfinPlayback(
         allowAudioStreamCopy: Boolean? = null,
         isLiveTv: Boolean = false,
         audioProfile: Boolean = false,
+        codecs: VideoCodecSupport = core.codecs(),
         /** The profile to negotiate with instead of the playback one ([JellyfinDeviceProfile.download]). */
         deviceProfile: JsonObject? = null,
     ): JsonObject {
@@ -466,7 +467,7 @@ internal class JellyfinPlayback(
         val body = buildJsonObject {
             put("UserId", core.userId)
             negotiation.forEach { (key, value) -> put(key, value) }
-            put("DeviceProfile", deviceProfile ?: JellyfinDeviceProfile.build(core.dialect, core.codecs, maxStreamingBitrate, maxResolution, isLiveTv, audioProfile))
+            put("DeviceProfile", deviceProfile ?: JellyfinDeviceProfile.build(core.dialect, codecs, maxStreamingBitrate, maxResolution, isLiveTv, audioProfile))
         }
         val response = core.post(
             "/Items/${JellyfinCore.segment(itemId)}/PlaybackInfo",
@@ -700,18 +701,22 @@ internal class JellyfinPlayback(
     }
 
     /**
-     * Kills the encode feeding [downloadUrl] by its play session (`DELETE /Videos/ActiveEncodings`), so a cancelled or
-     * paused download stops costing the server at once. Best effort: a failure is logged.
+     * Kills the encode feeding [downloadUrl] by its play session, so a cancelled or paused download stops costing the
+     * server at once.
      */
     suspend fun stopDownloadTranscode(downloadUrl: String) {
-        val playSessionId = JellyfinImageAbsolutizer.queryParams(downloadUrl)["PlaySessionId"]?.ifEmpty { null } ?: return
+        stopTranscode(JellyfinImageAbsolutizer.queryParams(downloadUrl)["PlaySessionId"]?.ifEmpty { null } ?: return)
+    }
+
+    /** Kills the encode of [playSessionId] (`DELETE /Videos/ActiveEncodings`). Best effort: a failure is logged. */
+    suspend fun stopTranscode(playSessionId: String) {
         try {
             val route = JellyfinLiveTvRoutes.activeEncodings(core.connection.deviceId, playSessionId)
             core.delete(route.path, route.query).throwIfError()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, e) { "Failed to stop a download's transcode" }
+            Log.w(TAG, e) { "Failed to stop a transcode" }
         }
     }
 

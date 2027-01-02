@@ -16,8 +16,10 @@ import com.edde746.plezy.plex.tv.PlexHomeSwitchStatus
 import com.edde746.plezy.plex.tv.buildPlexAccountConnection
 import com.edde746.plezy.plex.tv.switchPlexHomeUserWithPin
 import com.edde746.plezy.servers.childScope
+import com.edde746.plezy.servers.Connectivity
 import com.edde746.plezy.servers.MultiServerManager
 import com.edde746.plezy.servers.MultiServerStore
+import com.edde746.plezy.servers.OwnServers
 import com.edde746.plezy.settings.AppSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -28,7 +30,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlin.time.Clock
@@ -37,8 +41,9 @@ import kotlin.uuid.Uuid
 /**
  * How [ProfileServices.switchProfile] ended. [CANCELLED] (a PIN dialog dismissed, a newer switch) isn't an error;
  * [SIGN_IN_REJECTED]: plex.tv refused the Plex Home profile's account token, so the account needs signing in again.
+ * [NO_SERVER_ADDRESS]: no server answered, and plex.tv listed the profile's without a usable address.
  */
-enum class ProfileSwitchResult { SWITCHED, CANCELLED, FAILED, SIGN_IN_REJECTED }
+enum class ProfileSwitchResult { SWITCHED, CANCELLED, FAILED, SIGN_IN_REJECTED, NO_SERVER_ADDRESS }
 
 /** Where the app goes once [ProfileServices.start] has settled. */
 enum class BootRoute {
@@ -107,9 +112,10 @@ class ProfileServices(
     servers: MultiServerStore,
     val plexAuth: suspend () -> PlexAuthService,
     val jellyfinAuth: suspend (MediaBrowserDialect) -> JellyfinAuthService,
+    connectivityChanges: Flow<Connectivity>,
     scope: CoroutineScope,
     private val clock: Clock,
-) {
+) : OwnServers {
     private val work = scope.childScope()
 
     private val plexHome = PlexHomeService(
@@ -128,6 +134,7 @@ class ProfileServices(
         servers,
         plexAuth,
         shouldDeferInitialBind = { !startupClaimed && requiresSelectionOnOpen() },
+        connectivityChanges = connectivityChanges,
         scope = scope,
         clock = clock,
     )
@@ -138,7 +145,7 @@ class ProfileServices(
     private var startupClaimed = false
 
     /** Removing profiles, connections and accounts; follow a removal with [settleAfterRemoval]. */
-    val teardown = ProfileTeardown(data, connections, bindings, jellyfinAuth, work)
+    val teardown = ProfileTeardown(data, connections, bindings, plexAuth, jellyfinAuth, work)
 
     /** The local profiles and one per cached Plex Home user, most recently used first. */
     val profiles: StateFlow<List<Profile>> get() = provider.profiles
@@ -153,12 +160,21 @@ class ProfileServices(
 
     val bindState: StateFlow<ProfileBindState> get() = binder.bindState
 
+    override fun areOf(profileId: String): Boolean =
+        active.value?.id == profileId && bindState.value.let { !it.unsettled && it.profileId == profileId }
+
+    override suspend fun awaitOf(profileId: String): Boolean {
+        combine(active, bindState) { profile, _ -> profile?.id != profileId || areOf(profileId) }.first { it }
+        return areOf(profileId)
+    }
+
     private val mutableSwitching = MutableStateFlow(false)
     private var verifiedSwitches = 0
 
     /**
-     * A [switchProfile] is under way past its PIN: from the PIN accepted (or none needed) until the switch has ended,
-     * however it ends. A PIN still being asked or checked isn't a switch yet.
+     * A [switchProfile] to another profile is under way past its PIN: from the PIN accepted (or none needed) until the
+     * switch has ended, however it ends, and what its caller closes after it ([switchProfile]'s `afterSwitch`) with it.
+     * A PIN still being asked or checked isn't a switch yet.
      */
     val switching: StateFlow<Boolean> = mutableSwitching.asStateFlow()
 
@@ -227,6 +243,24 @@ class ProfileServices(
     /** The outcome of the bind running now, or of the last one. */
     suspend fun awaitBindingSettle(): Boolean = binder.awaitBindingSettle()
 
+    /** [ConnectionStore.checkReadable]. */
+    internal suspend fun checkReadable() = connections.checkReadable()
+
+    /** [checkReadable], and no sign-in is refused: a removal reads them all again once it has deleted. */
+    internal suspend fun checkRemovable() {
+        connections.checkReadable()
+        connections.list()
+    }
+
+    /**
+     * [ConnectionStore.checkWritable], for a sign-in. A keyring locked at the start left the profiles unread: a sign-in
+     * over them would make new ones, so it fails until the app started again.
+     */
+    internal suspend fun checkWritable() {
+        if (starting && connections.lockable) started.await()
+        connections.checkWritable()
+    }
+
     suspend fun rebindActive() = binder.rebindActive()
 
     /** Binds the active profile again when it is [profileId] (its connections changed). */
@@ -239,25 +273,49 @@ class ProfileServices(
      * Switches to [profile] from the UI and waits for its bind. A local profile's PIN is asked through [pinPrompt]
      * until right or cancelled; a protected Plex Home user's is checked with plex.tv before anything changes. When the
      * bind fails only for connectivity and the profile owns downloads, it stays active, offline; otherwise the profile
-     * active before comes back (without its PIN) and the switch [ProfileSwitchResult.FAILED]. [switching] holds from
-     * the PIN accepted until this returns or is cancelled.
+     * active before comes back (without its PIN) and the switch [ProfileSwitchResult.FAILED] or
+     * [ProfileSwitchResult.NO_SERVER_ADDRESS]. [switching] holds from the PIN accepted until this returns or is
+     * cancelled.
      */
-    suspend fun switchProfile(profile: Profile, pinPrompt: ProfilePinPrompt): ProfileSwitchResult {
+    suspend fun switchProfile(profile: Profile, pinPrompt: ProfilePinPrompt): ProfileSwitchResult = switchProfile(profile, pinPrompt, beforeSwitch = {})
+
+    /**
+     * [switchProfile] with [beforeSwitch] run once the PIN is accepted, the profile active before still so, and
+     * [afterSwitch] with its result while [switching] still holds: what the switch came from (a picker) closes under it.
+     */
+    internal suspend fun switchProfile(
+        profile: Profile,
+        pinPrompt: ProfilePinPrompt,
+        beforeSwitch: suspend () -> Unit,
+        afterSwitch: suspend (ProfileSwitchResult) -> Unit = {},
+    ): ProfileSwitchResult {
+        // Its bind would fail on a locked keyring, after the servers bound now were already let go.
+        try {
+            connections.checkReadable()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, e) { "Not switching to ${profile.displayName}: the sign-ins can't be read" }
+            return ProfileSwitchResult.FAILED
+        }
         // Claimed before the PIN is asked or checked with plex.tv: a switch asked for later supersedes this one while it
         // waits there.
         val request = provider.beginRequest()
         var verified = false
         try {
             return switchAfterPin(profile, pinPrompt, request) {
-                verified = true
-                mutableSwitching.value = ++verifiedSwitches > 0
-            }
+                if (profile.id != active.value?.id) {
+                    verified = true
+                    mutableSwitching.value = ++verifiedSwitches > 0
+                }
+                beforeSwitch()
+            }.also { afterSwitch(it) }
         } finally {
             if (verified) mutableSwitching.value = --verifiedSwitches > 0
         }
     }
 
-    private suspend fun switchAfterPin(profile: Profile, pinPrompt: ProfilePinPrompt, request: Int, onVerified: () -> Unit): ProfileSwitchResult {
+    private suspend fun switchAfterPin(profile: Profile, pinPrompt: ProfilePinPrompt, request: Int, onVerified: suspend () -> Unit): ProfileSwitchResult {
         val activation = activateWithPin(profile, pinPrompt, request, onVerified)
         if (activation.result != ProfileSwitchResult.SWITCHED) return activation.result
         val previous = activation.rollback
@@ -269,7 +327,9 @@ class ProfileServices(
         if (!isCurrent(profile.id)) return ProfileSwitchResult.CANCELLED
         if (bound) return ProfileSwitchResult.SWITCHED
 
-        if (binder.bindState.value.connectivityOnlyFailure) {
+        // Read now: binding the profile before again replaces the state.
+        val failed = binder.bindState.value
+        if (failed.connectivityOnlyFailure) {
             // Identity was checked before activation; the profile before doesn't own these downloads.
             val owned = data.downloadLibrary.getDownloadOwnerKeysForProfile(profile.id)
             if (!isCurrent(profile.id)) return ProfileSwitchResult.CANCELLED
@@ -295,7 +355,11 @@ class ProfileServices(
                 Log.w(TAG, e) { "Restoring ${previous.id} after a failed switch failed" }
             }
         }
-        return if (provider.committedGeneration == generation) ProfileSwitchResult.FAILED else ProfileSwitchResult.CANCELLED
+        return when {
+            provider.committedGeneration != generation -> ProfileSwitchResult.CANCELLED
+            failed.noServerAddress -> ProfileSwitchResult.NO_SERVER_ADDRESS
+            else -> ProfileSwitchResult.FAILED
+        }
     }
 
     /** Clears the active profile so the picker asks for one, and drops the bound servers. */
@@ -317,7 +381,8 @@ class ProfileServices(
         // for every account here: its bindings move to this row and it goes.
         val legacyId = "plex.${connection.clientIdentifier}"
         val legacy = if (build.accountUuid.isNotEmpty() && legacyId != connection.id) connections.get(legacyId)?.plexAccount() else null
-        val existedBefore = connections.get(connection.id) != null || legacy != null
+        // From the database: a stored account whose tokens don't read is no new one.
+        val existedBefore = connections.observeSummaries().first().any { it.id == connection.id } || legacy != null
         val moved = if (legacy == null) emptyList() else bindings.listForConnection(legacyId).map { it.copy(connectionId = connection.id) }
         bindings.commit(
             IdentityChange(
@@ -375,16 +440,7 @@ class ProfileServices(
         val current = active.value
         if (targetProfile == null && current == null && profiles.value.isNotEmpty()) return MediaBrowserAddResult.PickProfile
         val now = now()
-        val firstRun = if (targetProfile == null && current == null) {
-            LocalProfile(
-                id = newLocalProfileId(),
-                displayName = connection.userName.ifEmpty { connection.serverName },
-                sortOrder = now,
-                createdAt = now,
-            )
-        } else {
-            null
-        }
+        val firstRun = if (targetProfile == null && current == null) profileFor(connection, now) else null
         val profile = targetProfile ?: current ?: checkNotNull(firstRun)
         val row = ProfileConnection(profile.id, connection.id, connection.accessToken, connection.userId, tokenAcquiredAt = now)
         val priorActiveId = identity.activeProfileId()
@@ -414,6 +470,36 @@ class ProfileServices(
         }
         return MediaBrowserAddResult.Added(profile)
     }
+
+    /**
+     * Stores a Jellyfin/Emby sign-in made over profiles whose sign-ins a start couldn't read
+     * ([com.edde746.plezy.app.RootSession.signInAgain]): the token replaces the stored one for the profiles that use the
+     * server. No other profile gets it: a server none of the listed profiles uses (a new one, or one only the Home users
+     * of an unreadable Plex account use) gets a profile of its own, as on the first run. None is made active: the picker
+     * follows, and asks the PIN.
+     */
+    internal suspend fun restoreMediaBrowserConnection(connection: JellyfinConnection) {
+        data.acknowledgeRecoveryRequired()
+        provider.initialize()
+        val now = now()
+        val bound = bindings.bindingsForConnection(connection.id)
+        val listed = profiles.value.mapTo(HashSet()) { it.id }
+        val added = if (bound.none { it.profileId in listed }) profileFor(connection, now) else null
+        val rows = bound.map { it.copy(userToken = connection.accessToken, tokenAcquiredAt = now) } + listOfNotNull(
+            added?.let { ProfileConnection(it.id, connection.id, connection.accessToken, connection.userId, tokenAcquiredAt = now) },
+        )
+        bindings.commit(IdentityChange(profiles = listOfNotNull(added), connections = listOf(connection.stored()), bindings = rows))
+        provider.reloadFromStorage()
+        rows.forEach { binder.rebindIfActive(it.profileId) }
+    }
+
+    /** The local profile a first sign-in to [connection] makes. */
+    private fun profileFor(connection: JellyfinConnection, now: Long) = LocalProfile(
+        id = newLocalProfileId(),
+        displayName = connection.userName.ifEmpty { connection.serverName },
+        sortOrder = now,
+        createdAt = now,
+    )
 
     /**
      * Makes a local profile named [displayName] (trimmed; blank throws IllegalArgumentException) with an optional
@@ -571,7 +657,7 @@ class ProfileServices(
      * is accepted (or none is needed): once a newer change of the active profile was asked for, it stops wherever it is
      * with [ProfileSwitchResult.CANCELLED], changing nothing.
      */
-    private suspend fun activateWithPin(profile: Profile, pinPrompt: ProfilePinPrompt, request: Int, onVerified: () -> Unit): Activation {
+    private suspend fun activateWithPin(profile: Profile, pinPrompt: ProfilePinPrompt, request: Int, onVerified: suspend () -> Unit): Activation {
         // A PIN typed for a superseded request is a cancelled one.
         val prompt: ProfilePinPrompt = { target, incorrect -> pinPrompt(target, incorrect)?.takeIf { provider.isRequestCurrent(request) } }
         return when (profile) {
@@ -606,7 +692,7 @@ class ProfileServices(
         }
     }
 
-    private suspend fun activateVerified(profile: Profile, pin: String?, request: Int, onVerified: () -> Unit): Activation {
+    private suspend fun activateVerified(profile: Profile, pin: String?, request: Int, onVerified: suspend () -> Unit): Activation {
         if (!provider.isRequestCurrent(request)) return Activation(ProfileSwitchResult.CANCELLED)
         onVerified()
         // Captured now: while a PIN was checked another profile may have become active.
@@ -624,12 +710,13 @@ class ProfileServices(
 
     /**
      * Checks a protected Home user's PIN with plex.tv before the switch: the minted token is kept and, while [request]
-     * is current, the binder uses it once. Without the account or user to check, the binder's own bind decides.
+     * is current, the binder uses it once. Without the account to check with, the switch fails; without the user's
+     * account or uuid on the profile, the binder's own bind decides.
      */
     private suspend fun preVerifyPlexHomePin(profile: PlexHomeProfile, pinPrompt: ProfilePinPrompt, request: Int): PlexHomeSwitchStatus {
         val parentId = profile.parentConnectionId ?: return PlexHomeSwitchStatus.SUCCESS
         val homeUuid = profile.plexHomeUserUuid ?: return PlexHomeSwitchStatus.SUCCESS
-        val account = connections.get(parentId)?.plexAccount() ?: return PlexHomeSwitchStatus.SUCCESS
+        val account = connections.get(parentId)?.plexAccount() ?: return PlexHomeSwitchStatus.FAILED
         val result = mintPlexHomeUserToken(account, homeUuid, requiresPin = true, prompt = { pinPrompt(profile, it) }, persistProfileId = profile.id)
         if (result.succeeded && provider.isRequestCurrent(request)) binder.markPlexHomePreVerified(profile.id)
         return result.status

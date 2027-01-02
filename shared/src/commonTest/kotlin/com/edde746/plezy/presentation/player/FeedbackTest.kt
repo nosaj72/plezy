@@ -1,15 +1,18 @@
 package com.edde746.plezy.presentation.player
 
+import com.edde746.plezy.downloads.testMediaItem
 import com.edde746.plezy.input.InputEvent
 import com.edde746.plezy.input.InputKey
 import com.edde746.plezy.input.InputProfile
 import com.edde746.plezy.input.PlayerCommand
+import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.playback.session.NextEpisode
 import com.edde746.plezy.playback.session.SessionChoice
 import com.edde746.plezy.playback.session.SessionNotice
 import com.edde746.plezy.playback.session.SourceTrack
 import dev.edde746.mpv.engine.Track
 import dev.edde746.mpv.engine.TrackKind
+import kotlinx.coroutines.delay
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -114,26 +117,17 @@ class FeedbackTest {
         assertEquals(1, session.nextEpisodes)
     }
 
-    @Test
-    fun aPauseWithTheControlsHiddenBringsThemUpAndFlashesNothingOverThem() = playerTest {
-        hiddenAt(600.0)
-        press(InputKey.MEDIA_PAUSE)
-        assertTrue(state.controlsVisible, "the pause brings the controls up")
-        assertNull(state.transportFlash, "their Play/Pause says it: no message over it")
-    }
-
-    /** A play with the controls down flashes its glyph, each time anew. */
+    /** A pause or play with the controls down flashes its glyph, each time anew. */
     @Test
     fun aRepeatedTransportCommandFlashesAgain() = playerTest(InputProfile.TV) {
         playing()
         press(InputKey.MEDIA_PAUSE)
-        dispatch(PlayerCommand.HideControls)
+        assertEquals(TransportFlash(paused = true, serial = 1), state.transportFlash)
         press(InputKey.MEDIA_PLAY_PAUSE)
         assertEquals(TransportFlash(paused = false, serial = 2), state.transportFlash)
         advance(800.milliseconds)
         assertNull(state.transportFlash)
         press(InputKey.MEDIA_PAUSE)
-        dispatch(PlayerCommand.HideControls)
         press(InputKey.MEDIA_PLAY)
         assertEquals(TransportFlash(paused = false, serial = 4), state.transportFlash)
     }
@@ -351,6 +345,54 @@ class FeedbackTest {
         dispatch(PlayerCommand.ToggleSubtitles)
         assertEquals("Subtitles are burned into this stream. Change them from the subtitle menu.", state.osd)
         assertTrue(engine.selections.isEmpty())
+    }
+
+    /** Another quality or part loads the same item anew, with its subtitle shown: hidden, it stays hidden. */
+    @Test
+    fun aReloadOfTheItemKeepsItsSubtitlesHidden() = playerTest {
+        val english = Track(3, TrackKind.SUBTITLE, "English", "en", "subrip", selected = true, external = false)
+        sessionInfo { it.copy(item = testMediaItem("e1", MediaKind.EPISODE, "srv")) }
+        playing()
+        engineState { it.copy(tracks = listOf(english)) }
+        dispatch(PlayerCommand.ToggleSubtitles)
+        engineState { it.copy(loaded = false, tracks = emptyList()) }
+        playing()
+        engineState { it.copy(tracks = listOf(english.copy(id = 4))) }
+        assertTrue(state.subtitlesHidden)
+        assertEquals(listOf<Pair<TrackKind, Long?>>(TrackKind.SUBTITLE to null, TrackKind.SUBTITLE to null), engine.selections)
+        dispatch(PlayerCommand.ToggleSubtitles)
+        assertEquals<Pair<TrackKind, Long?>>(TrackKind.SUBTITLE to 4L, engine.selections.last())
+    }
+
+    /** Hidden and then chosen again, in the menu, from the server's or by a download, a subtitle shows over the reload. */
+    @Test
+    fun aReloadShowsASubtitleChosenAfterHiding() {
+        val english = Track(3, TrackKind.SUBTITLE, "English", "en", "subrip", selected = true, external = false)
+        val picks = listOf<PlayerHarness.() -> Unit>(
+            { dispatch(PlayerCommand.SelectTrack(TrackKind.SUBTITLE, 3)) },
+            { dispatch(PlayerCommand.SelectSourceTrack(TrackKind.SUBTITLE, 7)) },
+            // The item loads anew during the download, or as it ends.
+            {
+                session.downloads = { delay(1.milliseconds) }
+                dispatch(PlayerCommand.DownloadSubtitle("k1"))
+                engineState { it.copy(loaded = false, tracks = emptyList()) }
+                advance(1.milliseconds)
+            },
+            { dispatch(PlayerCommand.DownloadSubtitle("k1")) },
+        )
+        for ((index, pick) in picks.withIndex()) playerTest {
+            sessionInfo { it.copy(item = testMediaItem("e1", MediaKind.EPISODE, "srv"), subtitleSearch = true) }
+            playing()
+            engineState { it.copy(tracks = listOf(english)) }
+            dispatch(PlayerCommand.ToggleSubtitles)
+            pick()
+            engine.selections.clear()
+            engineState { it.copy(loaded = false, tracks = emptyList()) }
+            playing()
+            engineState { it.copy(tracks = listOf(english)) }
+            assertFalse(state.subtitlesHidden, "pick $index")
+            assertEquals(emptyList(), engine.selections, "pick $index")
+        }
     }
 
     @Test

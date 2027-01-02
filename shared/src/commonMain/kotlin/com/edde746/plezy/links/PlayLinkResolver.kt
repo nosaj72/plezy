@@ -9,25 +9,31 @@ import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.compareEpisodesSpecialsLast
 import com.edde746.plezy.model.firstUnwatchedEpisode
 import com.edde746.plezy.servers.LibraryLookupResult
+import com.edde746.plezy.servers.PlaylistLookupResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
-/** What a [DeepLink.Play] resolved to ([PlayLinkResolver]). */
+/** What a [DeepLink.Play], or the title of a [DeepLink.Open], resolved to ([PlayLinkResolver]). */
 sealed interface PlayLinkResolution {
-    /** Play [item]; [offline] plays its download because its server is away; [showPlay]: it plays as its show's Play. */
+    /**
+     * Play [item], or show its page; [offline] takes its download because its server is away; [showPlay]: it plays as its
+     * show's Play.
+     */
     data class Item(val item: MediaItem, val offline: Boolean = false, val showPlay: Boolean = false) : PlayLinkResolution
 
     /** Play the show or season [item] as a shuffled queue. */
     data class Shuffle(val item: MediaItem) : PlayLinkResolution
 
-    /** Play [playlist] in its order, or [shuffle]d. */
+    /** Play [playlist] from its top, or shuffled. */
     data class Playlist(val playlist: MediaPlaylist, val shuffle: Boolean) : PlayLinkResolution
 
     data class Failure(val reason: PlayLinkFailure) : PlayLinkResolution
@@ -40,16 +46,18 @@ enum class PlayLinkFailure {
     /** No reachable server has the title. */
     NOT_FOUND,
 
-    /** The link names something a link can't play (music, photos, collections, a playlist of music or photos). */
+    /** The link names something a link can't play (music, photos, collections). */
     UNSUPPORTED_ITEM,
 }
 
 /**
- * What resolving a [DeepLink.Play] reads from the app's servers.
+ * What resolving a link's title reads from the app's servers.
  *
  * @param serversChanged emits whenever servers connect or drop.
  * @param findCatalogCopies every copy of a catalogue target on the profile's servers, best first.
- * @param downloadedItem the downloaded item of `serverId:itemId`, or null when it isn't downloaded.
+ * @param findPlaylists every playlist with a target's title on its server, or on the profile's.
+ * @param downloadedItem the downloaded item of `serverId:itemId`, a show or season with a downloaded episode included, or
+ *   null when it isn't downloaded.
  * @param resolvePlexHash the Plex GUID hash Plex Discover has for a target's catalogue ids, or null when it has none;
  *   null when no Plex account is signed in. Plex can't look a library up by catalogue id on its current agent, so a
  *   link without `plex=` finds the title on Plex through this.
@@ -60,6 +68,7 @@ class PlayLinkSources(
     val hasOnlineServers: () -> Boolean,
     val serversChanged: Flow<*>,
     val findCatalogCopies: suspend (PlayTarget.Catalog) -> LibraryLookupResult,
+    val findPlaylists: suspend (PlayTarget.Playlist) -> PlaylistLookupResult,
     val downloadedItem: suspend (ServerId, String) -> MediaItem?,
     val resolvePlexHash: (suspend (PlayTarget.Catalog) -> String?)? = null,
 )
@@ -70,42 +79,57 @@ class PlayLinkSources(
  * An item link plays a download at once when its server is away; otherwise it waits up to [serverWait] for the server
  * (none in an offline session), fetches the item and picks by kind: a movie, episode or clip plays as it is; a show or
  * season shuffles with [PlayMode.SHUFFLE]; a show plays its On Deck episode, else its first episode (specials last); a
- * season its first unwatched episode, else its first. A playlist link waits for its server the same way and plays the
- * video playlist as a queue, in order or shuffled. A catalogue link waits for any server, finds every copy of the
- * title, and resumes the copy watched last.
+ * season its first unwatched episode, else its first. A catalogue link waits for any server, finds every copy of the
+ * title, and resumes the copy watched last. A playlist plays as [PlayMode] says; one named by its title is found the same
+ * way, and a title several have finds none of them.
+ *
+ * [find] finds the title itself the same way, for its page.
  */
 class PlayLinkResolver(private val sources: PlayLinkSources, private val serverWait: Duration = SERVER_WAIT) {
     suspend fun resolve(link: DeepLink.Play): PlayLinkResolution = when (val target = link.target) {
         is PlayTarget.Item -> resolveItem(target, link.mode)
-        is PlayTarget.Playlist -> resolvePlaylist(target, link.mode)
+        is PlayTarget.PlaylistById -> resolvePlaylistId(target, link.mode)
         is PlayTarget.Catalog -> resolveCatalog(target, link.mode)
+        is PlayTarget.Playlist -> resolvePlaylist(target, link.mode)
     }
 
-    private suspend fun resolvePlaylist(target: PlayTarget.Playlist, mode: PlayMode): PlayLinkResolution {
-        if (!waitFor { sources.isServerOnline(target.serverId) && sources.clientFor(target.serverId) != null }) {
-            return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
-        }
+    private suspend fun resolvePlaylistId(target: PlayTarget.PlaylistById, mode: PlayMode): PlayLinkResolution {
+        if (!waitFor { usable(target.serverId) }) return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
         val client = sources.clientFor(target.serverId) ?: return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
-        val playlist = try {
-            client.fetchPlaylistMetadata(target.playlistId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, e) { "Fetching playlist ${target.playlistId} on ${target.serverId} failed" }
-            return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
-        } ?: return PlayLinkResolution.Failure(PlayLinkFailure.NOT_FOUND)
-        if (playlist.playlistType != "video") return PlayLinkResolution.Failure(PlayLinkFailure.UNSUPPORTED_ITEM)
-        val onServer = if (playlist.serverId == null) playlist.copy(serverId = target.serverId.value) else playlist
-        return PlayLinkResolution.Playlist(onServer, shuffle = mode == PlayMode.SHUFFLE)
+        return playlist(client, target.playlistId, mode, missing = PlayLinkFailure.NOT_FOUND)
     }
 
-    private suspend fun resolveItem(target: PlayTarget.Item, mode: PlayMode): PlayLinkResolution {
-        val download = sources.downloadedItem(target.serverId, target.itemId)?.takeIf { it.kind.isVideo }
-        fun usable() = sources.isServerOnline(target.serverId) && sources.clientFor(target.serverId) != null
-        // A download plays at once instead of after waiting out an absent server.
-        if (download != null && !usable()) return PlayLinkResolution.Item(download, offline = true)
+    /**
+     * The title [target] names, itself and not what it would play: a server's item whatever its kind, and of a catalogue
+     * title's copies the one a play would take. Never a [PlayLinkResolution.Shuffle].
+     */
+    suspend fun find(target: PlayTarget): PlayLinkResolution = when (target) {
+        is PlayTarget.Item -> resolveItem(target, mode = null)
+        is PlayTarget.Catalog -> resolveCatalog(target, mode = null)
+        is PlayTarget.Playlist, is PlayTarget.PlaylistById -> PlayLinkResolution.Failure(PlayLinkFailure.UNSUPPORTED_ITEM)
+    }
 
-        if (!waitFor(::usable)) return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
+    /** Without a [mode] the item itself ([find]). */
+    private suspend fun resolveItem(target: PlayTarget.Item, mode: PlayMode?): PlayLinkResolution {
+        // A show or season has no file to play, but a page of its downloaded episodes.
+        suspend fun download() = sources.downloadedItem(target.serverId, target.itemId)?.takeIf { mode == null || it.kind.isVideo }
+            ?.let { PlayLinkResolution.Item(it, offline = true) }
+        fun usable() = usable(target.serverId)
+        // A download is taken at once instead of after waiting out an absent server. At the start of a profile the
+        // downloads may still be loading: the server, once there, doesn't wait for them.
+        if (!usable()) {
+            val early = coroutineScope {
+                val download = async { download() }
+                val connected = async { waitFor(::usable) }
+                val found = select {
+                    download.onAwait { it }
+                    connected.onAwait { if (it) null else download.await() }
+                }
+                (found ?: if (connected.await()) null else PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE))
+                    .also { coroutineContext.cancelChildren() }
+            }
+            if (early != null) return early
+        }
         val client = sources.clientFor(target.serverId) ?: return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
         val item = try {
             client.fetchItem(target.itemId)
@@ -113,12 +137,48 @@ class PlayLinkResolver(private val sources: PlayLinkSources, private val serverW
             throw e
         } catch (e: Exception) {
             Log.w(TAG, e) { "Fetching ${target.itemId} on ${target.serverId} failed" }
-            return if (download != null) PlayLinkResolution.Item(download, offline = true) else PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
+            return download() ?: PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
         } ?: return PlayLinkResolution.Failure(PlayLinkFailure.NOT_FOUND)
-        return forItem(client, item.onServer(target.serverId), mode)
+        val found = item.onServer(target.serverId)
+        return if (mode == null) PlayLinkResolution.Item(found) else forItem(client, found, mode)
     }
 
-    private suspend fun resolveCatalog(target: PlayTarget.Catalog, mode: PlayMode): PlayLinkResolution = coroutineScope {
+    private fun usable(serverId: ServerId) = sources.isServerOnline(serverId) && sources.clientFor(serverId) != null
+
+    private suspend fun resolvePlaylist(target: PlayTarget.Playlist, mode: PlayMode): PlayLinkResolution {
+        if (!waitFor { target.serverId?.let(::usable) ?: sources.hasOnlineServers() }) return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
+        val found = sources.findPlaylists(target)
+        if (found.playlists.isEmpty() && found.unansweredServerIds.isNotEmpty()) return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
+        val playlist = found.playlists.singleOrNull()
+        if (playlist == null) {
+            Log.w(TAG) { "${found.playlists.size} playlists have the link's title" }
+            return PlayLinkResolution.Failure(PlayLinkFailure.NOT_FOUND)
+        }
+        val client = ServerId.tryParse(playlist.serverId)?.let(sources.clientFor) ?: return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
+        return playlist(client, playlist.id, mode)
+    }
+
+    /** The playlist [id] as its own page reads it: a server's list of them doesn't always tell music from video. */
+    private suspend fun playlist(
+        client: MediaBackend,
+        id: String,
+        mode: PlayMode,
+        missing: PlayLinkFailure = PlayLinkFailure.SERVER_UNAVAILABLE,
+    ): PlayLinkResolution {
+        val playlist = try {
+            client.fetchPlaylistMetadata(id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, e) { "Playlist $id on ${client.serverId} failed" }
+            return PlayLinkResolution.Failure(PlayLinkFailure.SERVER_UNAVAILABLE)
+        } ?: return PlayLinkResolution.Failure(missing)
+        val onServer = if (playlist.serverId == null) playlist.copy(serverId = client.serverId.value) else playlist
+        return PlayLinkResolution.Playlist(onServer, shuffle = mode == PlayMode.SHUFFLE)
+    }
+
+    /** Without a [mode] the movie or show itself ([find]). */
+    private suspend fun resolveCatalog(target: PlayTarget.Catalog, mode: PlayMode?): PlayLinkResolution = coroutineScope {
         // Discover answers while the servers connect.
         val withPlexHash = async { withPlexHash(target) }
         if (!waitFor(sources.hasOnlineServers)) {
@@ -155,7 +215,12 @@ class PlayLinkResolver(private val sources: PlayLinkSources, private val serverW
         if (mode == PlayMode.SHUFFLE) return@coroutineScope PlayLinkResolution.Shuffle(copies.first().item)
 
         // Next: the copy being watched, and of several the one watched last.
-        val watching = copies.map { async { onDeck(it) } }.awaitAll().filter { it.episode != null }
+        val shows = copies.map { async { onDeck(it) } }.awaitAll()
+        val watching = shows.filter { it.episode != null }
+        if (mode == null) {
+            val latest = watching.ifEmpty { shows }.watchedLast { it.show }
+            return@coroutineScope PlayLinkResolution.Item(latest.show.onServer(latest.copy.serverId))
+        }
         if (watching.isNotEmpty()) {
             val latest = watching.watchedLast { it.show }
             return@coroutineScope PlayLinkResolution.Item(latest.episode!!.onServer(latest.copy.serverId), showPlay = true)
@@ -213,6 +278,7 @@ class PlayLinkResolver(private val sources: PlayLinkSources, private val serverW
                 }
             }
         }
+        MediaKind.PLAYLIST -> playlist(client, item.id, mode)
         else -> PlayLinkResolution.Failure(PlayLinkFailure.UNSUPPORTED_ITEM)
     }
 

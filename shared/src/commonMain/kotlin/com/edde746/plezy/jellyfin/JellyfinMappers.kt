@@ -47,6 +47,7 @@ class JellyfinImageAbsolutizer(val baseUrl: String) {
             grandparentArtPath = grandparentBackdrops?.firstOrNull() ?: absolutize(item.grandparentArtPath),
             grandparentBackdropPaths = grandparentBackdrops,
             roles = item.roles?.map { it.copy(thumbPath = absolutize(it.thumbPath)) },
+            directors = item.directors?.map { it.copy(thumbPath = absolutize(it.thumbPath)) },
         )
     }
 
@@ -245,6 +246,7 @@ object JellyfinMappers {
             parentThumbPath = item.str("SeasonId")?.let { itemImagePath(it, "Primary", item.str("SeasonPrimaryImageTag")) } ?: albumPrimary,
             parentIndex = item.int("ParentIndexNumber"),
             index = item.int("IndexNumber"),
+            indexEnd = item.int("IndexNumberEnd"),
             grandparentId = item.str("SeriesId") ?: (if (kind == MediaKind.TRACK) firstAlbumArtistId(item) else null),
             grandparentTitle = item.str("SeriesName") ?: (if (kind == MediaKind.TRACK) item.str("AlbumArtist") else null),
             grandparentThumbPath = item.str("SeriesId")?.let { itemImagePath(it, "Primary", item.str("SeriesPrimaryImageTag")) },
@@ -267,12 +269,12 @@ object JellyfinMappers {
             ratings = ratingSources(item, kind),
             isFavorite = userData?.bool("IsFavorite"),
             genres = stringsOrNamePairs(item, "Genres", "GenreItems"),
-            directors = peopleByType(people, "Director"),
+            directors = credits(people) { it == "Director" }?.map { it.copy(role = null) },
             writers = peopleByType(people, "Writer"),
             producers = peopleByType(people, "Producer"),
             countries = item.strings("ProductionLocations"),
             labels = stringsOrNamePairs(item, "Tags", "TagItems"),
-            roles = actors(people),
+            roles = credits(people) { it == "Actor" || it == "GuestStar" },
             mediaVersions = mediaVersions(item),
             playlistItemId = item.str("PlaylistItemId"),
             serverId = serverId,
@@ -459,8 +461,8 @@ object JellyfinMappers {
     private fun peopleByType(people: List<JsonObject>, type: String): List<String>? =
         people.filter { it.str("Type") == type }.mapNotNull { it.str("Name") }.ifEmpty { null }
 
-    private fun actors(people: List<JsonObject>): List<MediaRole>? = people
-        .filter { it.str("Type") == "Actor" || it.str("Type") == "GuestStar" }
+    private fun credits(people: List<JsonObject>, type: (String?) -> Boolean): List<MediaRole>? = people
+        .filter { type(it.str("Type")) }
         .map { MediaRole(id = it.str("Id"), tag = it.str("Name").orEmpty(), role = it.str("Role"), thumbPath = it.str("Id")?.let { pid -> itemImagePath(pid, "Primary", it.str("PrimaryImageTag")) }) }
         .ifEmpty { null }
 

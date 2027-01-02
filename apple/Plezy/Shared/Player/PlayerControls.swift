@@ -746,7 +746,7 @@ struct LiveLabel: View {
 
 #if os(iOS) || os(macOS)
 /// Back, play/pause and forward by the seek step (named for it, "Seek backward 10 seconds"), disabled while a
-/// watch-together room keeps playback from this device; for an episode of a series or an item of a queue between the
+/// watch-together room keeps playback from this device; with an item to play either way between the
 /// previous and the next buttons, each enabled as `PlayerUiState.episodes` has it; on the Mac, with chapters, the
 /// previous and the next chapter's buttons inside them, their tooltips the chapter each goes to
 /// (`PlayerUiState.previousChapterTitle`): iOS's centre transport and the Mac's in its control bar, at each one's sizes
@@ -990,7 +990,8 @@ enum SkipSymbol {
 /// would seek there). (Apple TV's is `TVTimeline`.)
 ///
 /// On the Mac it takes the keyboard's focus (Tab; a ring around it then): Left and Right seek through the store's keys
-/// as on the video, Up hides the controls (or goes to the prompt button while it shows), Down goes to play/pause.
+/// as on the video, Up hides the controls (or goes to the prompt button while it shows), Down goes to play/pause. A
+/// click or a drag leaves focus where it is.
 private struct ScrubBar: View {
     let state: PlayerUiState
     /// The timeline as its row read it (`PlayerModel.timeline`).
@@ -1108,8 +1109,9 @@ private struct ScrubBar: View {
     }
 
     /// The bar, and where its bubble goes; `raised` (the Mac's pointer over it) thickens the bar, scrubbing more so.
-    /// While the video plays the played part moves on at each frame between the store's reports
-    /// (`TimelineState.progressNow`).
+    /// While the video plays the played part moves on between the store's reports (`TimelineState.progressNow`), a
+    /// point at a time: over a film a point is seconds apart, and a frame at each refresh in between would draw the same
+    /// bar again.
     private func track(raised: Bool) -> some View {
         let scrub = timeline.scrub
         #if os(macOS)
@@ -1119,7 +1121,8 @@ private struct ScrubBar: View {
         #endif
         return GeometryReader { proxy in
             let width = proxy.size.width
-            TimelineView(.animation(paused: timeline.motion == nil)) { _ in
+            let point = timeline.motion.map { timeline.durationSeconds / max(Double(width), 1) / $0.speed }
+            TimelineView(.animation(minimumInterval: point, paused: timeline.motion == nil)) { _ in
                 let progress = Double(scrub?.progress ?? timeline.progressNow())
                 ZStack(alignment: .leading) {
                     Rectangle().fill(Palette.onVideo.opacity(0.25))
@@ -1152,8 +1155,8 @@ private struct ScrubBar: View {
 }
 
 #if os(macOS)
-/// The Mac timeline's keyboard focus (`ScrubBar`): focusable as `PlayerFocus.scrub` (Tab reaches it where the system's
-/// keyboard navigation is on), its own ring showing it. Up hides the controls, or goes to the prompt button while it
+/// The Mac timeline's keyboard focus (`ScrubBar`): focusable as `PlayerFocus.scrub` (Tab reaches it, with the system's
+/// keyboard navigation on or off), a ring showing it. Up hides the controls, or goes to the prompt button while it
 /// shows; Down goes to play/pause; every other key goes to the store as on the video (Left and Right seek).
 private struct MacTimelineKeys: ViewModifier {
     let state: PlayerUiState
@@ -1162,13 +1165,18 @@ private struct MacTimelineKeys: ViewModifier {
 
     func body(content: Content) -> some View {
         if let focus {
-            content
-                .focusable()
-                .focused(focus, equals: .scrub)
-                .focusRing(radius: 8)
-                .onKeyPress(phases: .all) { press in
-                    handle(press, focus: focus) ? .handled : .ignored
-                }
+            // Behind the bar, where no click reaches it: a click would give it focus and the ring. A view focusable for
+            // `.activate` alone takes no click either, but no Tab while the system's keyboard navigation is off.
+            content.background {
+                Color.clear
+                    .focusable()
+                    .focused(focus, equals: .scrub)
+                    .focusRing(radius: 8)
+                    .onKeyPress(phases: .all) { press in
+                        handle(press, focus: focus) ? .handled : .ignored
+                    }
+                    .allowsHitTesting(false)
+            }
         } else {
             content
         }

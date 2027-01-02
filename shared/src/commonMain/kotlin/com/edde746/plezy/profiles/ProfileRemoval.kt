@@ -21,17 +21,22 @@ interface ProfileDownloads {
  * the tracker connections, queued tracker writes and Seerr sessions of the profile scopes that went ([profileUserScope]:
  * a Plex Home user's are shared by each account's profile of that user, and go with it). Without [downloads] (a platform
  * without downloads) there are none to release.
+ *
+ * One profile's, connection's or account's removal signs out and binds what stays, so it changes nothing while the
+ * sign-ins can't be read ([ProfileServices.checkRemovable]); [logOutAll] goes on whatever the secret store refuses.
  */
 class ProfileRemoval(
     private val profiles: ProfileServices,
     private val data: LocalData,
     private val downloads: ProfileDownloads?,
     private val seerr: SeerrAccounts,
+    private val forgetEarlierRelease: suspend () -> Unit = {},
 ) {
     private val teardown: ProfileTeardown get() = profiles.teardown
 
     /** Deletes the local profile [profileId] ([ProfileTeardown.deleteLocalProfile]) with its downloads and integrations. */
     suspend fun deleteLocalProfile(profileId: String) {
+        profiles.checkRemovable()
         downloads?.deleteDownloadsForProfile(profileId)
         teardown.deleteLocalProfile(profileId)
         forgetIntegrations(setOf(profileId))
@@ -42,6 +47,7 @@ class ProfileRemoval(
      * downloads from the servers it no longer reaches; one it still reaches through another binding keeps them.
      */
     suspend fun removeProfileConnection(profileId: String, connection: StoredConnection) {
+        profiles.checkRemovable()
         downloads?.releaseDownloadsForProfileServers(profileId, teardown.serversLostByUnlinking(profileId, connection))
         teardown.removeProfileConnection(profileId, connection)
     }
@@ -66,6 +72,7 @@ class ProfileRemoval(
      * otherwise they're kept with their owners, which come back when the account signs in again.
      */
     suspend fun signOutPlexAccount(account: StoredConnection, deleteDownloads: Boolean): PlexAccountRemoval {
+        profiles.checkRemovable()
         val removal = teardown.planPlexAccountRemoval(account.id)
         if (deleteDownloads && downloads != null) {
             for (profileId in removal.removedVirtualProfileIds) downloads.deleteDownloadsForProfile(profileId)
@@ -79,7 +86,8 @@ class ProfileRemoval(
 
     /**
      * Logs out of everything ([ProfileServices.logOutAll]), every profile's tracker connections, queued tracker writes
-     * and Seerr sessions first, so nothing below hands them to the next sign-in.
+     * and Seerr sessions first, so nothing below hands them to the next sign-in. The sign-ins an earlier release left on
+     * the device go too ([forgetEarlierRelease]).
      */
     suspend fun logOutAll() {
         val scopes = buildSet {
@@ -91,6 +99,7 @@ class ProfileRemoval(
         data.trackerAccounts.clear()
         seerr.forgetScopes(scopes)
         profiles.logOutAll()
+        forgetEarlierRelease()
     }
 
     private suspend fun forgetIntegrations(profileIds: Set<String>) {

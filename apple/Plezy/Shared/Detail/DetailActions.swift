@@ -79,13 +79,14 @@ struct DetailActionRow: View {
             Image(systemName: "chevron.down")
                 .font(.body.weight(.bold))
                 .actionLabel()
-                .splitSegment(end: 12)
+                .splitSegment(end: 12, leading: false)
         }
         .menuIndicator(.hidden)
         #if os(macOS)
         .menuStyle(.button)
         #endif
         .splitSegmentStyle()
+        .arrowFocusable()
         .accessibilityLabel(T.shared.mediaMenu.playVersion)
         .accessibilityValue(
             [actions.versions.indices.contains(Int(actions.version)) ? actions.versions[Int(actions.version)] : nil,
@@ -176,7 +177,8 @@ struct DetailActionRow: View {
         .actionLabel()
         let button = Group {
             if segment {
-                Button(action: store.play) { label.splitSegment(end: 16) }
+                Button(action: store.play) { label.splitSegment(end: 16, leading: true) }
+                    .arrowFocusButton()
                     .splitSegmentStyle()
             } else {
                 Button(action: store.play) { label }
@@ -224,17 +226,22 @@ struct DetailActionRow: View {
         if actions.resume, kind == .show {
             extras.append(MenuExtra(id: "detail_play_from_beginning", label: T.shared.mediaMenu.playFromBeginning, icon: .replay, leading: true, run: store.playFromStart))
         }
-        menu.open(item: item, place: store.menuPlace, extras: extras, playTrailer: actions.trailer ? store.playTrailer : nil, onRow: onRow(level))
+        menu.open(item: item, place: store.menuPlace(), extras: extras, playTrailer: actions.trailer ? store.playTrailer : nil, onRow: onRow(level))
     }
 }
 
 private extension View {
     /// A segment's label in Play's split capsule: the row's line (`actionLabel`) padded to the round buttons' height
-    /// (`IconButton.circleInset` above and below), `end` from the capsule's end, the whole segment taking presses.
-    func splitSegment(end: CGFloat) -> some View {
-        padding(.vertical, IconButton.circleInset)
+    /// (`IconButton.circleInset` above and below), `end` from the capsule's end, the whole segment taking presses. The Mac's
+    /// focus ring rounds the segment's own side of the capsule, its `leading` one or the other.
+    func splitSegment(end: CGFloat, leading: Bool) -> some View {
+        let (lead, trail): (CGFloat, CGFloat) = leading ? (100, 0) : (0, 100)
+        return padding(.vertical, IconButton.circleInset)
             .padding(.horizontal, end)
             .contentShape(Rectangle())
+            .arrowFocusShape(
+                UnevenRoundedRectangle(topLeadingRadius: lead, bottomLeadingRadius: lead, bottomTrailingRadius: trail, topTrailingRadius: trail)
+            )
     }
 
     /// A segment of Play's split capsule: plain in the capsule's glass (`splitCapsule`); on Apple TV lit white while
@@ -261,21 +268,16 @@ private extension View {
 }
 
 extension MediaDetailStore {
-    /// Where the detail's menus open: on its show's own screen, so they offer no Go to series to it.
-    var menuPlace: MenuPlace {
-        MenuPlace(continueWatching: false, collectionId: nil, seriesId: seriesId(), albumId: nil, artistId: nil, titledImage: false)
-    }
-
     /// Opens the menu of the episode row `episodeId` (`MediaDetailStore.episodeItem`), offline too.
     func openEpisodeMenu(_ episodeId: String, in menu: MediaMenu) {
         guard let item = episodeItem(episodeId: episodeId) else { return }
-        menu.open(item: item, place: menuPlace)
+        menu.open(item: item, place: menuPlace())
     }
 
     /// Opens the menu of the season `seasonId` (`MediaDetailStore.seasonItem`); nothing offline.
     func openSeasonMenu(_ seasonId: String, in menu: MediaMenu) {
         guard let item = seasonItem(seasonId: seasonId) else { return }
-        menu.open(item: item, place: menuPlace)
+        menu.open(item: item, place: menuPlace())
     }
 }
 

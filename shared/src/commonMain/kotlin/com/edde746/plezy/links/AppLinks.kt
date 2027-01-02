@@ -5,6 +5,7 @@ import com.edde746.plezy.catalog.CatalogSource
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.buildGlobalKey
 import com.edde746.plezy.profiles.Profile
+import com.edde746.plezy.profiles.ProfilePinPrompt
 import com.edde746.plezy.profiles.ProfileSwitchResult
 import com.edde746.plezy.servers.OfflineWatchDownloads
 import com.edde746.plezy.strings.T
@@ -37,9 +38,6 @@ class AppLinks internal constructor(private val scope: CoroutineScope) {
 
     private val queue = DeepLinks(scope, ::report, { returnFromExternalPlayer(it) })
 
-    /** Whether a link is about to choose the profile: a profile picker must not ask over it. */
-    val selectsProfile: Boolean get() = queue.selectsProfile
-
     /** Takes a link the OS handed the app. */
     fun open(url: String) = queue.receive(url)
 
@@ -58,12 +56,14 @@ class AppLinks internal constructor(private val scope: CoroutineScope) {
 
     /**
      * Starts delivering links in the app over [servers]: profile switches through [servers]' profiles with [pinPrompt],
-     * sessions following the active profile, play links resolved over its servers ([PlayLinkResolver]: [downloads] for
+     * sessions following the active profile, a link's title resolved over its servers ([PlayLinkResolver]: [downloads] for
      * downloaded copies, no wait for a server while [isOffline], the connected Plex catalog ([plexCatalog]) for a
-     * catalogue link's Plex GUID) and handed to [launch] once the screens are the profile's ([screensFor]) and the app
-     * is [entered] (read again at each of [enteredChanges]), external player returns to [externalPlayerReturn]. A
-     * link's profile switch first ends the video playing ([beforeSwitch]), so its last progress report goes out as the
-     * profile it played for.
+     * catalogue link's Plex GUID) and handed to [launch], with how long the link may wait for a server, once the screens
+     * are the profile's ([screensFor]) and the app is [entered] (read again at each of [enteredChanges]), external
+     * player returns to [externalPlayerReturn]. A
+     * link's profile switch, its PIN accepted, first ends the video playing ([beforeSwitch]), so its last progress
+     * report goes out as the profile it played for; backing out of the PIN leaves the video.
+     * Under the picker a return owes ([picking]) a link picks its profile, and [picked] closes the picker.
      */
     internal fun start(
         servers: AppServers,
@@ -71,22 +71,37 @@ class AppLinks internal constructor(private val scope: CoroutineScope) {
         isOffline: () -> Boolean,
         plexCatalog: () -> CatalogSource?,
         beforeSwitch: suspend () -> Unit,
-        screensFor: suspend (profileId: String) -> Unit,
+        screensFor: suspend (profileId: String) -> Boolean,
         entered: () -> Boolean,
+        picking: () -> Boolean,
+        picked: suspend () -> Unit,
         enteredChanges: Flow<*>,
-        launch: suspend (DeepLink, PlayLinkResolver) -> Unit,
+        launch: suspend (link: DeepLink, resolver: PlayLinkResolver, serverWait: Duration) -> Unit,
         externalPlayerReturn: suspend (String) -> Unit,
     ) {
         val profiles = servers.profiles
         returnFromExternalPlayer = externalPlayerReturn
         queue.host = object : LinkProfiles {
             override val entered: Boolean get() = entered()
+            override val picking: Boolean get() = picking()
             override val profiles: List<Profile> get() = profiles.profiles.value
             override val activeProfileId: String? get() = profiles.active.value?.id
+            override val offline: Boolean get() = isOffline()
 
             override suspend fun switchTo(profile: Profile): ProfileSwitchResult {
-                beforeSwitch()
-                return profiles.switchProfile(profile, profiles.pinPrompt ?: { _, _ -> null })
+                // Only a choice made in the picker, its PIN typed over it, closes it: not one from before the return.
+                var inPicker = this.picking
+                val prompt: ProfilePinPrompt = { target, incorrect ->
+                    // In the picker a wrong PIN ends the link; the viewer goes on there.
+                    if (incorrect && inPicker) null else profiles.pinPrompt?.invoke(target, incorrect)?.also { inPicker = this.picking }
+                }
+                return profiles.switchProfile(
+                    profile,
+                    prompt,
+                    beforeSwitch = { if (profile.id != activeProfileId) beforeSwitch() },
+                    // Under the switch's cover, so the picker isn't seen again on its way out.
+                    afterSwitch = { result -> if (result == ProfileSwitchResult.SWITCHED && inPicker) picked() },
+                )
             }
 
             override val switchCommitted: Boolean get() = profiles.switching.value
@@ -106,7 +121,8 @@ class AppLinks internal constructor(private val scope: CoroutineScope) {
                 if (profileId != null && session?.profileId == profileId) return@collect
                 session?.let(queue::detach)
                 session = profileId?.takeIf { !profiles.bindState.value.unsettled }?.let { id ->
-                    LinkSession(id) { link ->
+                    LinkSession(id) { link, waitsForServer ->
+                        val serverWait = if (waitsForServer) PlayLinkResolver.SERVER_WAIT else Duration.ZERO
                         val store = servers.store
                         val plex = plexCatalog()
                         val resolver = PlayLinkResolver(
@@ -116,19 +132,24 @@ class AppLinks internal constructor(private val scope: CoroutineScope) {
                                 hasOnlineServers = { store.state.value.hasConnectedServers },
                                 serversChanged = store.state,
                                 findCatalogCopies = { target ->
-                                    servers.aggregation.findByExternalIdsAcrossServers(
+                                    servers.aggregation.findByExternalIdsAloneAcrossServers(
                                         target.ids,
                                         target.kind,
                                         store.state.value.expectedServerIds.toSet(),
-                                        plexGuid = target.plexGuid,
+                                        target.plexGuid,
                                     )
                                 },
-                                downloadedItem = { serverId: ServerId, itemId: String -> downloads.metadata(buildGlobalKey(serverId, itemId)) },
+                                findPlaylists = { target ->
+                                    servers.aggregation.findPlaylists(target.title, target.serverId?.let(::setOf) ?: store.state.value.expectedServerIds.toSet())
+                                },
+                                downloadedItem = { serverId: ServerId, itemId: String ->
+                                    buildGlobalKey(serverId, itemId).let { if (downloads.isDownloaded(it)) downloads.metadata(it) else null }
+                                },
                                 resolvePlexHash = if (plex == null) null else { target -> plex.resolveItemIds(target.kind, target.ids)?.plex },
                             ),
-                            serverWait = if (isOffline()) Duration.ZERO else PlayLinkResolver.SERVER_WAIT,
+                            serverWait = serverWait,
                         )
-                        launch(link, resolver)
+                        launch(link, resolver, serverWait)
                     }
                 }
                 session?.let(queue::attach)
@@ -136,7 +157,7 @@ class AppLinks internal constructor(private val scope: CoroutineScope) {
         }
     }
 
-    /** Shows [failure] as what a play link couldn't do ([message]). */
+    /** Shows [failure] as what a link to a title couldn't do ([message]). */
     internal fun report(failure: PlayLinkFailure) = report(
         when (failure) {
             PlayLinkFailure.SERVER_UNAVAILABLE -> T.deepLinks.serverUnavailable

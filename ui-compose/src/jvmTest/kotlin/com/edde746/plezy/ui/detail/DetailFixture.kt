@@ -32,6 +32,8 @@ import com.edde746.plezy.servers.OfflineWatchDownloads
 import com.edde746.plezy.servers.OfflineWatchProvider
 import com.edde746.plezy.servers.OfflineWatchQueue
 import com.edde746.plezy.servers.OfflineWatchSyncService
+import com.edde746.plezy.servers.OwnServers
+import com.edde746.plezy.servers.ProfileTrackerWatchMarks
 import com.edde746.plezy.servers.RemovalNotifier
 import com.edde746.plezy.servers.WatchActions
 import com.edde746.plezy.servers.WatchClients
@@ -43,6 +45,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import java.lang.reflect.Proxy
 import kotlin.time.Duration
 
@@ -78,6 +81,9 @@ internal class DetailFixture(
     private val watchActions = watchActions()
     private val watchState = WatchStateStore(notifier, scope)
 
+    /** The server answers and the profile sees it: its people's pages can open. */
+    val serverUsable = MutableStateFlow(true)
+
     val store = MediaDetailStore(
         route,
         DetailDeps(
@@ -93,6 +99,8 @@ internal class DetailFixture(
             downloads = if (downloads) Downloads() else null,
             shuffle = if (shuffle) ({ _: MediaItem -> error("shuffling is not part of these tests") }) else null,
             offline = Downloaded(),
+            serverUsable = { serverUsable.value },
+            serverChanges = serverUsable.map { },
         ),
         scope,
     )
@@ -157,12 +165,14 @@ internal class DetailFixture(
             downloads,
             clients,
             notifier,
-            { error("trackers are not part of these tests") },
+            unused<ProfileTrackerWatchMarks>(),
             unused<WatchedThresholdSource>(),
             offlineMode,
+            unused<OwnServers>(),
             scope,
             minSyncInterval = Duration.ZERO,
             forceSyncOnResume = false,
+            boundConnections = { error("no queued action replays in these tests") },
         )
         val offlineWatch = OfflineWatchProvider(sync, downloads, notifier, scope, { SpecialsOrdering.SPECIALS_LAST }, { false })
         return WatchActions(clients, offlineMode, offlineWatch, notifier, { _, _, _ -> error("trackers are not part of these tests") }, scope)
@@ -195,15 +205,23 @@ internal class DetailFixture(
         fun item(id: String, kind: MediaKind, title: String, block: MediaItem.() -> MediaItem = { this }) =
             MediaItem(id = id, backend = BackendKind.JELLYFIN, kind = kind, title = title, serverId = SERVER).block()
 
-        /** A movie in two versions with a trailer, one actor, a studio and [overview]; it can be downloaded. */
-        fun movie(tv: Boolean, overview: String = LONG_OVERVIEW, offline: Boolean = false, related: List<MediaHub> = emptyList()) = DetailFixture(
+        /** A movie in two versions with a trailer, one actor, a studio, [directors] and [overview]; it can be downloaded. */
+        fun movie(
+            tv: Boolean,
+            overview: String = LONG_OVERVIEW,
+            offline: Boolean = false,
+            related: List<MediaHub> = emptyList(),
+            directors: List<MediaRole>? = null,
+            cast: List<MediaRole> = listOf(MediaRole(id = "p1", tag = "Amy Adams", role = "Louise Banks")),
+        ) = DetailFixture(
             item("movie", MediaKind.MOVIE, "Arrival") {
                 copy(
                     summary = overview,
                     mediaVersions = listOf(MediaVersion("v1", videoResolution = "1080"), MediaVersion("v2", videoResolution = "4k")),
                     trailerKey = "/library/metadata/trailer",
-                    roles = listOf(MediaRole(id = "p1", tag = "Amy Adams", role = "Louise Banks")),
+                    roles = cast,
                     studio = "Paramount",
+                    directors = directors,
                 )
             },
             extras = listOf(item("trailer", MediaKind.MOVIE, "Trailer")),
@@ -224,6 +242,7 @@ internal class DetailFixture(
             episodes: Int = 3,
             firstEpisode: Int = 1,
             watched: List<Int> = emptyList(),
+            related: List<MediaHub> = emptyList(),
             opened: ((List<MediaItem>) -> Route.MediaDetail)? = null,
         ): DetailFixture {
             val seasons = (1..maxOf(2, watched.size)).map { n ->
@@ -244,6 +263,7 @@ internal class DetailFixture(
                 tv = tv,
                 downloads = true,
                 shuffle = true,
+                related = related,
                 opened = opened?.invoke(seasons),
             )
         }

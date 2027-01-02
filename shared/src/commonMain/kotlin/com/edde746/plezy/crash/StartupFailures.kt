@@ -1,8 +1,10 @@
 package com.edde746.plezy.crash
 
 import com.edde746.plezy.data.DataFault
+import com.edde746.plezy.data.isStorageFullError
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.log.Redactor
+import com.edde746.plezy.strings.T
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.io.buffered
@@ -29,6 +31,9 @@ internal expect fun osDescription(): String
 /** The named steps of the app's start; their ids are stable: persisted records and Sentry tags match on them. */
 enum class StartupPhase(val id: String) {
     PREFERENCES("preferences"),
+
+    /** Reading the stored sign-ins from a secret store that can be locked (Linux's keyring). */
+    CREDENTIALS("credentials"),
     CRASH_REPORTING("crash-reporting"),
     LOCALE("locale"),
     WINDOW_MANAGER("window-manager"),
@@ -62,6 +67,7 @@ enum class StartupPhase(val id: String) {
  * @param reported whether it reached the crash reporter (or never can: reports off, a build without them).
  * @param dataFault why the app's saved data can't be used, when that is what failed: the failure screen then offers
  *   to reset it.
+ * @param storageFull a full disk is what failed. Of the start that is failing only: it isn't kept.
  */
 data class StartupFailureRecord(
     val id: String,
@@ -74,8 +80,12 @@ data class StartupFailureRecord(
     val platform: String,
     val reported: Boolean = false,
     val dataFault: DataFault? = null,
+    val storageFull: Boolean = false,
 ) {
     val phaseId: String get() = phase?.id ?: "unknown"
+
+    /** What failed as the failure screen names it: the full disk, which the user can do something about, else the error's type. */
+    val reason: String get() = if (storageFull) T.downloads.reasonDeviceStorageFull else errorType
 
     /** One line for the log and the crash report: `[phase] Type: message`. */
     val headline: String get() = "[$phaseId] $errorType: $message"
@@ -153,6 +163,7 @@ data class StartupFailureRecord(
                 appVersion = appVersion,
                 platform = platform,
                 dataFault = DataFault.of(error),
+                storageFull = isStorageFullError(error),
             )
         }
 
@@ -275,11 +286,13 @@ class StartupFailures(directory: String) {
      * Sends the record on disk to the crash reporter, once: [send] (null while no reporter runs: the record waits for
      * the next start) gives it to the reporter and says whether it took it; only then is it marked reported. A user who
      * turned reports off ([optedIn] false) or a build that has none ([canEverReport] false) never sends it, so it is
-     * marked reported at once rather than kept forever.
+     * marked reported at once rather than kept forever. So is a locked keyring ([StartupPhase.CREDENTIALS]), which is
+     * no crash.
      */
     suspend fun flush(optedIn: Boolean, canEverReport: Boolean, send: ((StartupFailureRecord) -> Boolean)?) {
         val record = peek()
         if (record == null || record.reported) return
+        if (record.phase == StartupPhase.CREDENTIALS) return markReported(record)
         if (!optedIn || !canEverReport) {
             Log.d(TAG) { if (optedIn) "startup failure not reported: this build has no crash reports" else "startup failure not reported: crash reports are off" }
             markReported(record)

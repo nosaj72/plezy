@@ -4,6 +4,7 @@ import com.edde746.plezy.image.Artwork
 import com.edde746.plezy.data.downloads.DownloadedMediaStatus
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.MediaRatingSource
+import com.edde746.plezy.model.MediaRole
 import com.edde746.plezy.presentation.browse.HubUi
 import com.edde746.plezy.presentation.browse.MediaCardUi
 import com.edde746.plezy.presentation.downloads.DownloadButtonSpec
@@ -35,10 +36,15 @@ data class MediaDetailUiState(
     /** Studio, directors and rating ("Studio" → "A24"). */
     val info: List<InfoRowUi>,
     /**
-     * Everything the TV layout waits for has landed (the item with its download button, its extras and related hubs, its
-     * episodes): it reveals its sections below the action row.
+     * Everything the TV layout waits for has landed (the item with its download button, its extras, its episodes, a
+     * movie's related hubs): it reveals its sections below the action row.
      */
     val ready: Boolean,
+    /**
+     * A [ready] show's related hubs are still to come: the page doesn't wait for them, whose request can take far longer
+     * than its episodes'. The TV layout holds back what lies under them until they have, so nothing shown moves.
+     */
+    val relatedPending: Boolean = false,
     /**
      * The action row's buttons are all known (the item with its download button, a movie's or show's extras for the
      * trailer, Play's target or a show's episodes); once true it stays so. Until then the hero is the card's it was
@@ -257,6 +263,21 @@ data class CastUi(
     /** The character played. */
     val role: String?,
     val image: Artwork?,
+    /**
+     * The credit a press opens ([MediaDetailStore.personRoute]); null where no person page exists (a catalog title's)
+     * or none can open now (its server can't be used).
+     */
+    val credit: MediaRole? = null,
 )
 
-data class InfoRowUi(val label: String, val value: String)
+/**
+ * A label and its value ("Studio" → "A24"). A value of names some of which have a person's page is [links] too, in
+ * [value]'s order, joined by the list separator; else (or while their server can't be used) [links] is empty.
+ */
+data class InfoRowUi(val label: String, val value: String, val links: List<InfoLinkUi> = emptyList())
+
+/**
+ * A name in an [InfoRowUi]'s value: a press opens the page of its [credit] ([MediaDetailStore.personRoute], as a cast
+ * member's); plain text without one.
+ */
+data class InfoLinkUi(val text: String, val credit: MediaRole)

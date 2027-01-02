@@ -98,6 +98,26 @@ class PlayerTransportTest {
         }
     }
 
+    /**
+     * With nothing to play either way (a movie alone) Previous and Next aren't there, on TV and on the desktop; the
+     * chapter buttons stay, off. On TV the D-pad walks the rest from the previous chapter on.
+     */
+    @Test
+    fun aMovieAloneHasNoPreviousOrNext() {
+        for (formFactor in listOf(FormFactor.TV, FormFactor.DESKTOP)) runComposeUiTest {
+            val probe = PlayerProbe()
+            player(formFactor, probe = probe) { testPlayerState(episodes = null) }
+            waitForIdle()
+            assertEquals(transport - "player.previous" - "player.next", transport.filter { it in probe.bounds }, "$formFactor")
+            if (formFactor == FormFactor.TV) {
+                repeat(3) { press(Key.DirectionLeft) }
+                runOnIdle { assertEquals("player.previousChapter", probe.focused) }
+                repeat(5) { press(Key.DirectionRight) }
+                runOnIdle { assertEquals("player.options", probe.focused) }
+            }
+        }
+    }
+
     /** The chapter buttons are off without chapters; with them they seek to the previous and the next one. */
     @Test
     fun theChapterButtonsSeekByChapterWhereThereAreChapters() = runComposeUiTest {
@@ -123,14 +143,42 @@ class PlayerTransportTest {
         }
     }
 
-    /** The time left and the clock time the video ends show together in the timeline row, on every form factor. */
+    /**
+     * The time left and the clock time the video ends show together in the timeline row; on TV the time left alone, as
+     * the top bar says when it ends.
+     */
     @Test
     fun theTimelineSaysWhenTheVideoEnds() {
         val timeline = MutableStateFlow(testTimeline.copy(endsAt = "Ends at 21:43", finishClock = "21:43"))
-        for (formFactor in listOf(FormFactor.DESKTOP, FormFactor.TV, FormFactor.HANDHELD)) {
+        for (formFactor in listOf(FormFactor.DESKTOP, FormFactor.HANDHELD)) {
             runComposeUiTest {
                 player(formFactor, timeline = timeline) { testPlayerState() }
                 onNodeWithText("${testTimeline.remaining} · 21:43").assertExists()
+                onNodeWithText("Ends at 21:43").assertDoesNotExist()
+            }
+        }
+        runComposeUiTest {
+            tvPlayer(timeline = timeline) { testPlayerState() }
+            onNodeWithText(testTimeline.remaining).assertExists()
+            onNodeWithText("Ends at 21:43").assertExists()
+        }
+    }
+
+    /** At the very end the end time goes, and the seek bar keeps the width it had beside it; seeking back, it comes back. */
+    @Test
+    fun theSeekBarKeepsItsWidthAsTheEndTimeGoesAtTheEnd() {
+        val ending = testTimeline.copy(endsAt = "Ends at 21:43", finishClock = "21:43")
+        val ended = testTimeline.copy(position = "0:20", remaining = "−0:00", progress = 1f, positionSeconds = 20.0)
+        for (formFactor in listOf(FormFactor.DESKTOP, FormFactor.TV)) runComposeUiTest {
+            val probe = PlayerProbe()
+            val timeline = MutableStateFlow(ending)
+            player(formFactor, probe = probe, timeline = timeline) { testPlayerState() }
+            waitForIdle()
+            val width = probe.bounds.getValue("player.scrub").width
+            for (now in listOf(ended, ending)) {
+                timeline.value = now
+                waitForIdle()
+                assertEquals(width, probe.bounds.getValue("player.scrub").width, 1f, "$formFactor at ${now.remaining}")
             }
         }
     }

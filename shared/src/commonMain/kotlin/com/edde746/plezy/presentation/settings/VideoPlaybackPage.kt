@@ -322,7 +322,7 @@ internal class VideoPlaybackPage(
         scopeRow(rows, SYNC_SCOPE, AppSettings.syncOffsetScope, T.settings.scopeSyncOffsets, SettingIcon.SYNC_OFFSET),
     )
 
-    /** A remember row; a pick goes through [ScopedPlayerPrefs.setScope], which resets the globals a keyed scope leaves. */
+    /** A remember row; a pick goes through [ScopedPlayerPrefs.setScope], which resets the globals to or from a keyed scope. */
     private fun scopeRow(rows: Rows, id: String, setting: DeviceSetting<PlayerSettingScope>, title: String, icon: SettingIcon) =
         rows.choice(id, title, choices(PlayerSettingScope.entries, ::scopeLabel), value(setting), icon) { picked ->
             scope.launch { guarded("storing ${setting.key}") { ScopedPlayerPrefs.setScope(settings, setting, picked) } }
@@ -396,7 +396,7 @@ internal class VideoPlaybackPage(
         private val BUFFER_SIZES = listOf(64, 128, 256, 512, 1024)
 
         private const val H264 = "h264"
-        private val CODECS = listOf("av1" to "AV1", "hevc" to "HEVC", H264 to "H.264")
+        private val CODECS = listOf("av1" to "AV1", "hevc" to "HEVC", H264 to "H.264", "vc1" to "VC-1")
 
         private val READ: List<DeviceSetting<*>> = listOf(
             AppSettings.useExternalPlayer, AppSettings.selectedExternalPlayer,

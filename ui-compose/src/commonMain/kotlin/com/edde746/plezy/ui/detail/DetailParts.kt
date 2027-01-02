@@ -15,13 +15,16 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -45,6 +48,17 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalLayoutDirection
+import com.edde746.plezy.model.MediaRole
+import com.edde746.plezy.presentation.detail.InfoLinkUi
+import com.edde746.plezy.presentation.navigation.Route
+import com.edde746.plezy.ui.focus.DirectionalMoves
+import androidx.compose.foundation.focusGroup
+import com.edde746.plezy.ui.components.DetailLinkText
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -61,8 +75,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -112,7 +127,10 @@ import com.edde746.plezy.ui.icons.watchedIcon
 import com.edde746.plezy.ui.image.LogoRecolour
 import com.edde746.plezy.ui.image.RemoteImage
 import com.edde746.plezy.ui.menu.anchorsMenus
+import com.edde746.plezy.ui.navigation.LocalDock
 import com.edde746.plezy.ui.probe.layoutProbe
+import com.edde746.plezy.ui.components.NarrowHero
+import com.edde746.plezy.ui.components.rising
 import com.edde746.plezy.ui.ratings.RatingBadge
 import com.edde746.plezy.presentation.layout.CardShape
 import com.edde746.plezy.presentation.browse.MediaCardUi
@@ -125,22 +143,32 @@ import com.edde746.plezy.ui.trackers.DetailWatchlistButton
 /**
  * The item's clear logo (else its name) at the bottom of [box], centred or from the start ([centred]): the logo
  * aspect-fit in the box, the name in the page's headline size on as many lines as it takes, growing the box downwards
- * when taller. A logo that fails to load gives its place to the name. An episode's own title follows on a line of its
- * own. [titleModifier] goes to the logo's or the name's box. Harness names `detail.title`, `detail.logo`.
+ * when taller. With a [slot] (narrow pages, [NarrowHero]) a logo's place is that tall, the logo standing on its foot and
+ * reaching up out of it as tall as [box] lets it. A logo that fails to load gives its place to the name, on the same
+ * foot. An episode's own title follows on a line of its own. [titleModifier] goes to the logo's or the name's box,
+ * [nameModifier] to the name; [onLogo] hears whether the logo loaded. Harness names `detail.title`, `detail.logo`.
  */
 @Composable
-internal fun TitleArt(hero: DetailHeroUi, centred: Boolean, box: DpSize, titleModifier: Modifier = Modifier) {
-    val layout = LocalWindowLayout.current
-    val style = when {
-        LocalAppearance.current.tv -> MaterialTheme.typography.headlineLarge
-        layout.widthClass == WidthClass.COMPACT -> MaterialTheme.typography.headlineMedium
-        else -> MaterialTheme.typography.displaySmall
-    }.copy(textAlign = if (centred) TextAlign.Center else TextAlign.Start).contentDirection()
+internal fun TitleArt(
+    hero: DetailHeroUi,
+    centred: Boolean,
+    box: DpSize,
+    titleModifier: Modifier = Modifier,
+    slot: Dp? = null,
+    nameModifier: Modifier = Modifier,
+    onLogo: (Boolean) -> Unit = {},
+) {
+    val style = titleStyle().copy(textAlign = if (centred) TextAlign.Center else TextAlign.Start).contentDirection()
     val alignment = if (centred) Alignment.BottomCenter else Alignment.BottomStart
-    val name = @Composable { Text(hero.title, style = style) }
+    val name = @Composable { Text(hero.title, nameModifier, style = style) }
+    val logoPlace = when {
+        hero.logo == null -> Modifier
+        slot != null -> Modifier.height(slot)
+        else -> Modifier.heightIn(min = box.height)
+    }
     Column(horizontalAlignment = if (centred) Alignment.CenterHorizontally else Alignment.Start) {
         Box(
-            titleModifier.fillMaxWidth().then(if (hero.logo != null) Modifier.heightIn(min = box.height) else Modifier).layoutProbe("detail.title"),
+            titleModifier.fillMaxWidth().then(logoPlace).layoutProbe("detail.title"),
             contentAlignment = alignment,
         ) {
             val logo = hero.logo
@@ -150,11 +178,13 @@ internal fun TitleArt(hero: DetailHeroUi, centred: Boolean, box: DpSize, titleMo
                 RemoteImage(
                     logo,
                     contentDescription = hero.title,
-                    modifier = Modifier.widthIn(max = box.width).fillMaxWidth().height(box.height).layoutProbe("detail.logo"),
+                    modifier = Modifier.then(if (slot != null) Modifier.rising(box.height) else Modifier)
+                        .widthIn(max = box.width).fillMaxWidth().height(box.height).layoutProbe("detail.logo"),
                     contentScale = ContentScale.Fit,
                     alignment = alignment,
-                    error = { Box(Modifier.fillMaxWidth(), contentAlignment = alignment) { name() } },
+                    error = { Box(if (slot != null) Modifier.fillMaxSize() else Modifier.fillMaxWidth(), contentAlignment = alignment) { name() } },
                     logo = LogoRecolour.TITLE,
+                    onResult = { _, loaded -> onLogo(loaded) },
                 )
             }
         }
@@ -168,6 +198,14 @@ internal fun TitleArt(hero: DetailHeroUi, centred: Boolean, box: DpSize, titleMo
             )
         }
     }
+}
+
+/** The item's name's style where it stands for its logo ([TitleArt]). */
+@Composable
+internal fun titleStyle(): TextStyle = when {
+    LocalAppearance.current.tv -> MaterialTheme.typography.headlineLarge
+    LocalWindowLayout.current.widthClass == WidthClass.COMPACT -> MaterialTheme.typography.headlineMedium
+    else -> MaterialTheme.typography.displaySmall
 }
 
 /** The metadata line: "S1 E4", the date or year, certification, duration, the edition, the quality labels and the genres. Harness name `detail.infoLine`. */
@@ -474,35 +512,119 @@ private const val OVERVIEW_KEY = "overview"
 /**
  * The information block: studio, directors and rating, each its label over its value. One focus stop (a keyboard or a
  * D-pad reaches it, the page scrolling to it), its ring [StopInset] off its lines and outside the column, so its words
- * line up with the headings above; Up leaves it for the section above,
- * and the other keys stay. Not a stop at all without [focusStop] (a person's facts above their titles, which Up from
- * the titles passes). Harness name `detail.info`.
+ * line up with the headings above; Up leaves it for the section above, Down for the bar docked under the page while one
+ * shows ([LocalDock]), and the other keys stay. Not a stop at all without [focusStop] (a person's facts above their
+ * titles, which Up from the titles passes). A value of names that open pages ([InfoRowUi.links]) has those names as the
+ * stops instead ([InfoLinks]), the block scrolled into view whole as one takes focus. Harness name `detail.info`.
  */
 @Composable
-internal fun Information(rows: List<InfoRowUi>, modifier: Modifier = Modifier, focusStop: Boolean = true) {
+internal fun Information(
+    rows: List<InfoRowUi>,
+    modifier: Modifier = Modifier,
+    focusStop: Boolean = true,
+    focus: FocusMemory? = null,
+    personRoute: (MediaRole) -> Route? = { null },
+) {
     if (rows.isEmpty()) return
     val shape = RoundedCornerShape(12.dp)
-    val stop = if (focusStop) {
-        Modifier
+    val names = rows.any { row -> row.links.any { link -> personRoute(link.credit) != null } }
+    val whole = remember { BringIntoViewRequester() }
+    val scope = rememberCoroutineScope()
+    // The names gaining or losing their pages (the server coming or going) while the block has focus: the focus stays
+    // in it, on the first name or on the block.
+    val block = remember { FocusRequester() }
+    val within = remember { booleanArrayOf(false) }
+    val wasWithin = within[0]
+    LaunchedEffect(names) { if (wasWithin) block.requestFocus() }
+    val tracked = Modifier.onFocusChanged { within[0] = it.hasFocus }.focusRequester(block)
+    val dock = LocalDock.current
+    val stop = if (names) {
+        tracked
+            .bringIntoViewRequester(whole)
+            .onFocusChanged { if (it.hasFocus) scope.launch { whole.bringIntoView() } }
+            .focusGroup()
+    } else {
+        tracked
+            // For the way back up from the dock.
+            .then(if (focus != null && dock != null) Modifier.rememberFocus(focus, "info") else Modifier)
             .focusRing(shape)
             .focusProperties {
-                down = FocusRequester.Cancel
+                down = dock ?: FocusRequester.Cancel
                 left = FocusRequester.Cancel
                 right = FocusRequester.Cancel
             }
             .focusable()
-    } else {
-        Modifier
     }
     Column(
-        modifier.layoutProbe("detail.info", reportsFocus = focusStop)
+        modifier.layoutProbe("detail.info", reportsFocus = focusStop && !names)
             .then(if (focusStop) Modifier.bleed(StopInsetSide).then(stop).padding(StopInset) else Modifier.padding(vertical = 4.dp)),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         for (row in rows) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(row.label, style = MaterialTheme.typography.labelLarge, color = PlezyColors.TextMuted)
-                Text(row.value, style = MaterialTheme.typography.bodyMedium.contentDirection())
+                if (row.links.none { link -> personRoute(link.credit) != null }) {
+                    Text(row.value, style = MaterialTheme.typography.bodyMedium.contentDirection())
+                } else {
+                    InfoLinks(row.links, focus, personRoute)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * [links], at least one of which has a page, set apart by [LinkGap] alone, wrapping: each whose [personRoute] (asked as
+ * a cast card asks it) has a page a [DetailLinkText] that is a focus stop of its own (a keyboard's or a D-pad's), ringed
+ * [LinkInset] past its word so the words stay where plain text has them and no ring meets the next name. Moving into
+ * them (Down from the rail above) lands on the first; the keys toward the reading direction's end and start move to
+ * the next and the previous of them, across wrapped lines too, and stop at the ends; Down goes where the
+ * block's does. A name too long for a line wraps. Harness names `detail.info.<i>`.
+ */
+@Composable
+private fun InfoLinks(links: List<InfoLinkUi>, focus: FocusMemory?, personRoute: (MediaRole) -> Route?) {
+    val style = MaterialTheme.typography.bodyMedium.contentDirection()
+    val color = LocalContentColor.current
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val below = LocalDock.current ?: FocusRequester.Cancel
+    val requesters = remember(links.size) { List(links.size) { FocusRequester() } }
+    val routes = links.map { link -> personRoute(link.credit) }
+    val linked = links.indices.filter { routes[it] != null }
+    FlowRow(
+        Modifier
+            .focusProperties {
+                onEnter = { if (requestedFocusDirection in DirectionalMoves) requesters[linked.first()].requestFocus() }
+            }
+            .focusGroup(),
+        horizontalArrangement = Arrangement.spacedBy(LinkGap),
+    ) {
+        links.forEachIndexed { index, link ->
+            Row {
+                val at = linked.indexOf(index)
+                val previous = linked.getOrNull(at - 1)?.let(requesters::get) ?: FocusRequester.Cancel
+                val next = linked.getOrNull(at + 1)?.let(requesters::get) ?: FocusRequester.Cancel
+                DetailLinkText(
+                    link.text,
+                    routes[index],
+                    style,
+                    color,
+                    Modifier
+                        .weight(1f, fill = false)
+                        .bleed(LinkInset)
+                        .then(if (focus != null) Modifier.rememberFocus(focus, "info/$index") else Modifier)
+                        .focusRequester(requesters[index])
+                        .focusRing(RoundedCornerShape(6.dp))
+                        .focusProperties {
+                            down = below
+                            left = if (rtl) next else previous
+                            right = if (rtl) previous else next
+                        }
+                        .padding(horizontal = LinkInset)
+                        .layoutProbe("detail.info.$index"),
+                    maxLines = Int.MAX_VALUE,
+                    minLines = 1,
+                    stop = true,
+                )
             }
         }
     }
@@ -512,8 +634,14 @@ internal fun Information(rows: List<InfoRowUi>, modifier: Modifier = Modifier, f
 private val StopInsetSide = 12.dp
 private val StopInset = PaddingValues(horizontal = StopInsetSide, vertical = 8.dp)
 
+/** A name's ring's room past its word ([InfoLinks]). */
+private val LinkInset = 6.dp
+
+/** The room between two names ([InfoLinks]): their rings stay [LinkGap] − 2 × [LinkInset] apart. */
+private val LinkGap = 20.dp
+
 /**
- * Cast as a row of round portraits ([ShelfRow]): each opens the actor's titles ([MediaDetailStore.castRoute]); Left and
+ * Cast as a row of round portraits ([ShelfRow]): each opens the actor's titles ([MediaDetailStore.personRoute]); Left and
  * Right move along the row, scrolling it, Up and Down leave it. Harness names `detail.cast.<i>`.
  */
 @Composable
@@ -522,7 +650,7 @@ internal fun CastShelf(cast: List<CastUi>, focus: FocusMemory, intents: DetailIn
     val width = rowCardWidth(CardShape.POSTER) * 0.8f
     ShelfRow(T.discover.cast, cast.indices.toList(), key = { it }, modifier = modifier.layoutProbe("detail.cast", reportsFocus = false)) { _, index ->
         val member = cast[index]
-        val target = intents.store.castRoute(index)
+        val target = member.credit?.let(intents.store::personRoute)
         PersonCard(member, width, target?.let { { intents.navigate(it) } }, Modifier.rememberFocus(focus, "cast/$index").layoutProbe("detail.cast.$index"))
     }
 }
@@ -538,26 +666,23 @@ internal fun PersonCard(cast: CastUi, width: Dp, onClick: (() -> Unit)?, modifie
             Modifier
                 .size(width)
                 .focusRing(CircleShape)
-                .clearAndSetSemantics {
-                    contentDescription = listOfNotNull(cast.name, cast.role).joinToString(", ")
-                    role = Role.Button
-                }
-                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, enabled = onClick != null) { onClick?.invoke() },
+                .semantics { contentDescription = listOfNotNull(cast.name, cast.role).joinToString(", ") }
+                .then(if (onClick == null) Modifier else Modifier.clickable(interactionSource = null, indication = null, role = Role.Button, onClick = onClick)),
         ) {
-            PersonPhoto(cast.image, Modifier.matchParentSize())
+            PersonPhoto(cast.image, Modifier.matchParentSize().clearAndSetSemantics {})
         }
         // Its line height in ems, so the lines stay together as the name shrinks.
         val name = MaterialTheme.typography.titleSmall.let { it.copy(lineHeight = (it.lineHeight.value / it.fontSize.value).em) }
         Text(
             cast.name,
-            Modifier.padding(top = 6.dp),
+            Modifier.padding(top = 6.dp).semantics { hideFromAccessibility() },
             style = name,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
             autoSize = LabelAutoSize(name.fontSize, byWord = true),
         )
-        cast.role?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = PlezyColors.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center) }
+        cast.role?.let { Text(it, Modifier.semantics { hideFromAccessibility() }, style = MaterialTheme.typography.bodySmall, color = PlezyColors.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center) }
     }
 }
 

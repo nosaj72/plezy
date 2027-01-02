@@ -100,6 +100,8 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     private var startupFailure: String?
     /// Loads and START_FILE events so far: a stats reading that spans one is of the replaced file.
     private var fileStarts: UInt64 = 0
+    /// The next speed is a watch-together room's correction (`onSpeedCorrection`).
+    private var speedCorrection = false
     /// The playback info shows (`setStatsWanted`).
     private var statsWanted = false
     /// Bumped by each change of `statsWanted`: a reading, a reply or a timer of an earlier run finds itself stale.
@@ -124,9 +126,12 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     private var subtitleMargins = ""
     /// The picture's place on the surface as mpv last reported it (`osd-dimensions`).
     private var pictureFrame = SubtitleFrame.companion.SCREEN
-    /// mpv's `volume-max`, the `max_volume` setting the playback started with (`MpvStartup.volumeMax`): mpv refuses a
-    /// volume above it (`setVolume`).
-    private let volumeMax: Double
+    /// mpv's `volume-max`, which `setVolume` keeps within (mpv refuses a volume above it): the `max_volume` setting the
+    /// playback started with (`MpvStartup.volumeMax`), or a line of the user's mpv.conf that mpv took over it; nil until
+    /// mpv answers with it (`create`). On `queue`.
+    private var volumeMax: Double?
+    /// The volume the player asked for before `volumeMax` came, set in place of the opening one once it does. On `queue`.
+    private var requestedVolume: Double?
     /// The user's mpv.conf (`MpvUserConfig`): mpv reads it after the engine's own options; it wins over the app's later
     /// writes (`setAppProperty`).
     private let userConfig: MpvUserConfig
@@ -149,13 +154,17 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     /// The audio options, the AudioPassthrough setting and the speed, applied in an order that never hands a bitstream
     /// to the filter, a fold or another speed (on `queue`). Passthrough names `passthroughCodecs` and leaves
     /// `audio-exclusive` alone: on the Mac it would open every CoreAudio output, PCM included, in hog mode, and on iOS
-    /// and tvOS it is on from the start (`options`). mpv answers the writes later (`completeIfRejected` logs a
-    /// refusal), so none is rolled back here.
+    /// and tvOS it is on from the start (`options`). The user's mpv.conf keeps the options it sets; the speed is the
+    /// player's own. mpv answers the writes later (`completeIfRejected` logs a refusal), so none is rolled back here.
     private lazy var audio = AudioStateReconciler(
         normalizationFilter: AudioOptionsKt.LOUDNESS_NORMALIZATION_FILTER,
-        codecs: { MpvAppleOutput.passthroughCodecs.joined(separator: ",") },
+        // None where mpv.conf lists its own, which stay: the app's passthrough is then never in effect.
+        codecs: { [unowned self] in
+            userConfig.appWrites(name: "audio-spdif") ? MpvAppleOutput.passthroughCodecs.joined(separator: ",") : ""
+        },
         warn: { [log] message, _ in log.error("mpv \(message)") },
         writer: AudioPropertyWriter { [unowned self] name, value in
+            guard name == "speed" || userConfig.appWrites(name: name) else { return }
             setProperty(name, value)
             if name == "audio-spdif" { log.notice("audio-spdif = \(value.isEmpty ? "(none)" : value)") }
         }
@@ -214,7 +223,6 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
         )
         let startup = Startup(settings: settings)
         userConfig = MpvStartup.shared.userConfig(settings: settings)
-        volumeMax = userConfig.get(name: "volume-max").flatMap { Double($0) } ?? startup.volumeMax
         #if !os(macOS)
         surface.onOutputRangeChange = { [weak self] in
             guard let self else { return }
@@ -281,7 +289,7 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
                 request: request, streamBufferCap: MpvLoad.shared.MAX_STREAM_BUFFER_BYTES, uncachedRoots: uncachedRoots,
                 cacheForced: userConfig.get(name: "cache") == "yes"
             ),
-            headerFields: MpvLoad.shared.headerFields(headers: request.headers)
+            headerFields: request.headers.isEmpty ? nil : MpvLoad.shared.headerFields(headers: request.headers)
         )
         queue.async { [self] in
             guard !released else { return }
@@ -301,11 +309,16 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
             // file opens (`complete`); one it refuses refuses the load (`refuse`), and nothing opens, but for a playback
             // default (`MpvLoad.refusalFailsLoad`), whose refusal is only logged.
             setValues(file, load: id)
-            core.setProperty("http-header-fields", file.headerFields) { [self] error in
+            let headersSet: (MpvError?) -> Void = { [self] error in
                 if let error { return answer(error, load: id) }
                 // The load's last value is in, and mpv refused none before it: the load hasn't failed, nor was it stopped.
                 guard id == lifecycle.state.loadId, lifecycle.state.error == nil, id != stoppedLoad else { return }
                 open(load: id, file: file)
+            }
+            if let headerFields = file.headerFields {
+                core.setProperty("http-header-fields", headerFields, completion: headersSet)
+            } else {
+                core.command(MpvLoad.shared.CLEAR_HEADERS, completion: headersSet)
             }
             publish()
         }
@@ -405,10 +418,14 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     /// the clock meanwhile, and a watch-together room's guest would drift off the room. A seek back to the position
     /// before the write (or to a seek's target still on its way) drops that audio, and playback goes on at the new
     /// speed from there; the seek stays where the picture is, so it shows no buffering (`MpvLifecycle.seekInPlace`).
-    /// The other outputs keep a short buffer and need no seek.
+    /// The other outputs keep a short buffer and need no seek, nor does a room's correction (`onSpeedCorrection`): a seek
+    /// at its start and its end would cost the guest more time than it wins. The clock is then off by the correction's few
+    /// percent of the buffer until it ends, which the room allows, and right after it.
     func setSpeed(speed: Double) {
         queue.async { [self] in
-            let flush = speed != audio.accepted.rate && audioOutputDriver == "avfoundation" && gate == nil && lifecycle.state.loaded
+            let correction = speedCorrection
+            speedCorrection = false
+            let flush = speed != audio.accepted.rate && !correction && audioOutputDriver == "avfoundation" && gate == nil && lifecycle.state.loaded
             reconcileAudio(audio.requestRate(rate: speed))
             guard flush else { return }
             let position = seekTarget ?? lifecycle.state.positionSeconds
@@ -416,6 +433,11 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
             seekTarget = position
             command(["seek", String(position), "absolute+exact"])
         }
+    }
+
+    /// The next `setSpeed` is a watch-together room's correction, or the way back from one (`PlatformPlayback`).
+    func onSpeedCorrection() {
+        queue.async { [self] in speedCorrection = true }
     }
 
     func setSubtitleDelay(seconds: Double) {
@@ -571,9 +593,14 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     }
 
     func setVolume(volume: Double) {
-        // mpv rejects a volume above `volume-max` instead of clamping it.
-        let clamped = min(max(volume, 0), volumeMax)
-        queue.async { [self] in setProperty("volume", clamped) }
+        queue.async { [self] in
+            guard let volumeMax else {
+                requestedVolume = volume
+                return
+            }
+            // mpv rejects a volume above `volume-max` instead of clamping it.
+            setProperty("volume", min(max(volume, 0), volumeMax))
+        }
     }
 
     func setMuted(muted: Bool) {
@@ -614,6 +641,7 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
             #if !os(tvOS)
             if let hwdec = lifecycle.state.hwdec, hwdec != "no" {
                 let answer = UncheckedBox(onResult)
+                let directory = userConfig.get(name: "screenshot-directory") ?? Self.screenshotDirectory
                 return DispatchQueue.main.async { [surface] in
                     let image = MainActor.assumeIsolated { UncheckedBox(Self.capture(surface.renderLayer)) }
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -621,8 +649,8 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
                             log.error("screenshot: no frame on the display layer")
                             return answer.value(false)
                         }
-                        let saved = FrameCapture.write(frame, to: Self.screenshotDirectory)
-                        if !saved { log.error("screenshot: couldn't write it to \(Self.screenshotDirectory)") }
+                        let saved = FrameCapture.write(frame, to: directory)
+                        if !saved { log.error("screenshot: couldn't write it to \(directory)") }
                         answer.value(KotlinBoolean(value: saved))
                     }
                 }
@@ -643,9 +671,10 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     #endif
 
     #if !os(tvOS)
-    /// Where screenshots go: the user's Pictures on the Mac, as on the desktops; on iPhone and iPad the app's Documents,
-    /// which the Files app shows (`UIFileSharingEnabled`). Debug builds started with `-screenshotDirectory <path>` (the
-    /// UI tests on a Mac someone works at) write there instead.
+    /// Where screenshots go unless the user's mpv.conf says (`screenshot-directory`): the user's Pictures on the Mac, as
+    /// on the desktops; on iPhone and iPad the app's Documents, which the Files app shows (`UIFileSharingEnabled`).
+    /// Debug builds started with `-screenshotDirectory <path>` (the UI tests on a Mac someone works at) write there
+    /// instead.
     private static let screenshotDirectory: String = {
         #if DEBUG
         if let path = UserDefaults.standard.string(forKey: "screenshotDirectory") { return path }
@@ -837,6 +866,8 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
             setAppProperty("audio-device", device)
         }
         #endif
+        // The volume's top before the user's mpv.conf, whose line mpv takes over it.
+        setProperty("volume-max", String(startup.volumeMax))
         // The user's mpv.conf after the engine's own values; every later app write yields to it (`setAppProperty`).
         // iOS' and tvOS' libmpv has no Lua, so no conditional profiles: mpv refuses `load-auto-profiles` there, and a
         // profile with a `profile-cond` never applies.
@@ -849,9 +880,14 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
                 if let error { log.error("mpv.conf \(name): \(error.description)") }
             }
         }
-        // The volume's top and the opening volume come last, after every other startup value (`MpvStartup`'s order).
-        setAppProperty("volume-max", String(volumeMax))
-        setProperty("volume", min(startup.volume, volumeMax))
+        // The opening volume comes last, after every other startup value (`MpvStartup`'s order), within the top as mpv
+        // took it; a volume the player asked for meanwhile goes in its place.
+        core.getProperty("volume-max", format: .double) { [self] result in
+            let top = (try? result.get())?.double ?? startup.volumeMax
+            volumeMax = top
+            setProperty("volume", min(max(requestedVolume ?? startup.volume, 0), top))
+            requestedVolume = nil
+        }
     }
 
     /// Platform output options (`MpvAppleOutput`) and the app's, after the ones every engine sets
@@ -975,7 +1011,11 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
         guard !released, let file = openedFile, lifecycle.reload(reload: reload) else { return }
         let load = lifecycle.state.loadId
         setValues(file)
-        setProperty("http-header-fields", file.headerFields)
+        if let headerFields = file.headerFields {
+            setProperty("http-header-fields", headerFields)
+        } else {
+            command(MpvLoad.shared.CLEAR_HEADERS)
+        }
         core.loadfile([file.url, "replace"]) { [self] result in
             switch result {
             case let .success(entry): entries.issued(loadId: load, entry: entry)
@@ -1103,7 +1143,15 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
                 lifecycle.unavailable(name: name)
             }
             if name == "video-params" {
-                ambientLighting.onVideoParams(displayAspect: MpvState.shared.displayAspect(videoParams: value.string))
+                let aspect = MpvState.shared.displayAspect(videoParams: value.string)
+                ambientLighting.onVideoParams(displayAspect: aspect)
+                #if os(macOS)
+                if let aspect = aspect?.doubleValue {
+                    DispatchQueue.main.async { [surface] in
+                        MainActor.assumeIsolated { surface.pictureInPicture.shape(aspect) }
+                    }
+                }
+                #endif
             }
             if name == "audio-out-params/format" {
                 log.notice("audio-out-params/format = \(value.string ?? "none")")
@@ -1379,12 +1427,14 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
 
 }
 
-/// A load's file as mpv gets it (`MpvPlayerEngine.load`): its URL and its values as mpv's properties (`MpvLoad`).
+/// A load's file as mpv gets it (`MpvPlayerEngine.load`): its URL and its values as mpv's properties (`MpvLoad`);
+/// `headerFields` nil without headers: mpv's list is emptied then (`MpvLoad.CLEAR_HEADERS`), since mpv reads an empty
+/// value as one blank header line, which ends every request's headers before a URL's user:password.
 private struct LoadFile {
     let url: String
     let decodingOptions: [String: String]
     let fileProperties: [String: String]
-    let headerFields: String
+    let headerFields: String?
 }
 
 /// A stats reading under way (`MpvPlayerEngine.readStats`): the answers so far and what it still waits for.

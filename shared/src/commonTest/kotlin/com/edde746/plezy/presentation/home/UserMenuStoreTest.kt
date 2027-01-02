@@ -1,6 +1,7 @@
 package com.edde746.plezy.presentation.home
 
 import com.edde746.plezy.app.BrowserMode
+import com.edde746.plezy.backend.HealthStatus
 import com.edde746.plezy.presentation.navigation.Route
 import com.edde746.plezy.presentation.onboarding.AccountsHost
 import com.edde746.plezy.presentation.onboarding.ProfilePickerStore
@@ -31,6 +32,8 @@ private class MenuHost : AccountsHost {
         opened += route
     }
     override fun back() = Unit
+    override fun replace(from: Route, route: Route) = Unit
+    override fun leave(from: Route) = Unit
     override suspend fun connectionAdded(from: Route, pickProfile: Boolean) = Unit
     override suspend fun profileChosen(from: Route) = Unit
     override fun leavePicker(from: Route) = Unit
@@ -40,7 +43,7 @@ private class MenuHost : AccountsHost {
     override fun pickRequired() = Unit
     override suspend fun pickProfile(): Boolean = false
     override suspend fun borrowInto(profileId: String): Boolean = false
-    override fun openUrl(url: String, mode: BrowserMode): Boolean = false
+    override suspend fun openUrl(url: String, mode: BrowserMode): Boolean = false
     override fun closeBrowser() = Unit
     override fun exit() = Unit
 }
@@ -102,7 +105,7 @@ class UserMenuStoreTest {
     }
 
     @Test
-    fun `switching shows only once the PIN is accepted and the menu waits until the switch ends`() = profileTest { h ->
+    fun `a switch starts only once the PIN is accepted and the menu waits until the switch ends`() = profileTest { h ->
         val menu = menu(h)
         val kids = menu.store.state.value.profiles.first { it.name == "Kids" }
         h.mediaBrowser.healthDelay[jellyfin(userId = "user-b").id] = 2.seconds
@@ -110,20 +113,37 @@ class UserMenuStoreTest {
         menu.store.switchTo(kids.id)
         runCurrent()
         assertEquals("Kids", menu.pins.request.value?.title)
-        assertFalse(menu.store.state.value.switching, "nothing covers the PIN pad")
+        assertFalse(h.services.switching.value, "no switch while the PIN pad shows")
 
         menu.pins.submit("1234")
         advanceTimeBy(1_000)
-        assertTrue(menu.store.state.value.switching)
+        assertTrue(h.services.switching.value)
         menu.store.act(UserMenuAction.SETTINGS)
         assertTrue(menu.settings.isEmpty(), "the menu is off while switching")
 
         advanceTimeBy(5_000)
         assertEquals(kids.id, h.services.active.first()?.id)
         val state = menu.store.state.value
-        assertFalse(state.switching)
+        assertFalse(h.services.switching.value)
         assertEquals("Kids", state.active?.name)
         assertEquals(listOf("User user-a", "Guest"), state.profiles.map { it.name })
+    }
+
+    @Test
+    fun `a failed switch ends once the old profile is back and says so`() = profileTest { h ->
+        val menu = menu(h)
+        val active = h.services.active.value?.id
+        h.mediaBrowser.health[jellyfin(userId = "user-c").id] = HealthStatus.OFFLINE
+        h.mediaBrowser.healthDelay[jellyfin().id] = 3.seconds
+
+        menu.store.switchTo(menu.store.state.value.profiles.first { it.name == "Guest" }.id)
+        advanceTimeBy(1_000)
+        assertTrue(h.services.switching.value)
+
+        advanceTimeBy(5_000)
+        assertEquals(active, h.services.active.value?.id)
+        assertFalse(h.services.switching.value)
+        assertEquals(T.errors.failedToSwitchProfile("Guest"), menu.store.state.value.message)
     }
 
     @Test
@@ -133,12 +153,12 @@ class UserMenuStoreTest {
 
         menu.store.switchTo(menu.store.state.value.profiles.first { it.name == "Kids" }.id)
         runCurrent()
-        assertFalse(menu.store.state.value.switching)
+        assertFalse(h.services.switching.value)
         menu.pins.cancel()
         advanceTimeBy(5_000)
 
         assertEquals(active, h.services.active.value?.id)
-        assertFalse(menu.store.state.value.switching)
+        assertFalse(h.services.switching.value)
         assertNull(menu.store.state.value.message)
     }
 

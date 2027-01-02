@@ -6,6 +6,7 @@ import com.edde746.plezy.backend.MediaServerHttpErrorType
 import com.edde746.plezy.backend.MediaServerHttpException
 import com.edde746.plezy.backend.PlaybackSessionTerminatedException
 import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.engine.mock.respond
 import io.ktor.client.plugins.HttpTimeoutCapability
 import io.ktor.client.request.HttpRequestData
 import kotlinx.coroutines.awaitCancellation
@@ -109,6 +110,15 @@ class PlexClientHttpContractTest {
     }
 
     @Test
+    fun `a lookup that wants the server only fails when it does not answer`() = runTest {
+        seedItem("live-only")
+        val client = testPlexClient({ throw ConnectTimeoutException("item lookup timed out") }, store)
+
+        assertFailsWith<MediaServerHttpException> { client.fetchItem("live-only", cached = false) }
+        client.close()
+    }
+
+    @Test
     fun `a transient timeout without a cache row propagates`() = forEachLookup { onDeck ->
         val client = testPlexClient({ throw ConnectTimeoutException("item lookup timed out") }, store)
 
@@ -153,8 +163,77 @@ class PlexClientHttpContractTest {
         for (query in queries) {
             for (key in listOf("includeChapters", "includeMarkers", "includeStreams", "includeGuids")) assertEquals("1", query[key])
             assertNull(query["checkFiles"])
+            assertNull(query["asyncRefreshLocalMediaAgent"])
+            assertNull(query["asyncRefreshAnalysis"])
         }
         assertNotNull(store.get(scope, "/library/metadata/5"))
+        client.close()
+    }
+
+    private val analysedMovie =
+        """{"MediaContainer":{"Metadata":[{"ratingKey":"6","type":"movie","title":"Movie","duration":420000,
+        |"Media":[{"id":1,"duration":420000,"videoCodec":"h264","Part":[{"id":1,"key":"/library/parts/1/file.mkv","duration":420000,
+        |"Stream":[{"streamType":1,"id":10,"codec":"h264"}]}]}]}]}}""".trimMargin()
+
+    @Test
+    fun `the detail page read lets the server refresh and analyse the item after answering`() = runTest {
+        val queries = mutableListOf<Map<String, String>>()
+        val client = testPlexClient({ request ->
+            queries += request.url.parameters.entries().associate { it.key to it.value.single() }
+            jsonResponse(analysedMovie)
+        }, store)
+
+        val page = client.fetchItemWithOnDeck("6", backgroundRefresh = true)
+
+        assertEquals(420_000L, page.item?.durationMs)
+        assertEquals("1", queries.single()["asyncRefreshLocalMediaAgent"])
+        assertEquals("1", queries.single()["asyncRefreshAnalysis"])
+        client.close()
+    }
+
+    @Test
+    fun `a detail page read answered before the file is analysed reads it again waiting and caches only the whole row`() = runTest {
+        val unanalysed = """{"MediaContainer":{"Metadata":[{"ratingKey":"6","type":"movie","title":"Movie",
+            |"Media":[{"id":1,"Part":[{"id":1,"key":"/library/parts/1/file.mkv"}]}]}]}}""".trimMargin()
+        val queries = mutableListOf<Map<String, String>>()
+        val client = testPlexClient({ request ->
+            val query = request.url.parameters.entries().associate { it.key to it.value.single() }
+            queries += query
+            jsonResponse(if ("asyncRefreshAnalysis" in query) unanalysed else analysedMovie)
+        }, store)
+
+        val page = client.fetchItemWithOnDeck("6", backgroundRefresh = true)
+
+        assertEquals(listOf("1", null), queries.map { it["asyncRefreshAnalysis"] })
+        assertEquals(listOf<String?>("1", "1"), queries.map { it["asyncRefreshLocalMediaAgent"] })
+        assertEquals(420_000L, page.item?.durationMs)
+        assertEquals("h264", page.item?.mediaVersions?.single()?.videoCodec)
+        val cached = store.get(scope, "/library/metadata/6")?.get("MediaContainer")?.jsonObject?.get("Metadata")?.jsonArray?.single()?.jsonObject
+        assertEquals("420000", cached?.get("duration")?.jsonPrimitive?.content)
+        client.close()
+    }
+
+    @Test
+    fun `a detail page read whose second part stays unanalysed waits for the plain read and caches that row`() = runTest {
+        fun movie(secondPart: String) = """{"MediaContainer":{"Metadata":[{"ratingKey":"6","type":"movie","title":"Movie","duration":420000,
+            |"Media":[{"id":1,"duration":420000,"videoCodec":"h264","Part":[
+            |{"id":1,"key":"/library/parts/1/file.mkv","duration":210000,"Stream":[{"streamType":1,"id":10,"codec":"h264"}]},
+            |{"id":2,"key":"/library/parts/2/file.mkv"$secondPart}]}]}]}}""".trimMargin()
+        val queries = mutableListOf<Map<String, String>>()
+        val client = testPlexClient({ request ->
+            val query = request.url.parameters.entries().associate { it.key to it.value.single() }
+            queries += query
+            val whole = ""","duration":210000,"Stream":[{"streamType":1,"id":20,"codec":"h264"}]"""
+            jsonResponse(movie(if ("asyncRefreshLocalMediaAgent" in query) "" else whole))
+        }, store)
+
+        client.fetchItemWithOnDeck("6", backgroundRefresh = true)
+
+        assertEquals(listOf("1" to "1", "1" to null, null to null), queries.map { it["asyncRefreshLocalMediaAgent"] to it["asyncRefreshAnalysis"] })
+        val cached = store.get(scope, "/library/metadata/6")?.get("MediaContainer")?.jsonObject?.get("Metadata")?.jsonArray?.single()?.jsonObject
+        val part = cached?.get("Media")?.jsonArray?.single()?.jsonObject?.get("Part")?.jsonArray?.last()?.jsonObject
+        assertEquals("210000", part?.get("duration")?.jsonPrimitive?.content)
+        assertEquals("20", part?.get("Stream")?.jsonArray?.single()?.jsonObject?.get("id")?.jsonPrimitive?.content)
         client.close()
     }
 
@@ -441,6 +520,9 @@ class PlexClientHttpContractTest {
         val unreachable = testPlexClient({ throw ConnectTimeoutException("down") }, store)
         assertEquals(HealthStatus.OFFLINE, unreachable.checkHealth())
         unreachable.close()
+        val portal = testPlexClient({ respond("<html>Sign in to this network</html>") }, store)
+        assertEquals(HealthStatus.OFFLINE, portal.checkHealth())
+        portal.close()
     }
 
     // Timeline termination.

@@ -12,6 +12,7 @@ import com.edde746.plezy.backend.PlaybackInitializationResult
 import com.edde746.plezy.backend.SubtitlePreference
 import com.edde746.plezy.backend.TranscodeFallbackReason
 import com.edde746.plezy.backend.TranscodeQualityPreset
+import com.edde746.plezy.jellyfin.VideoCodecSupport
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
@@ -415,6 +416,34 @@ class PlexClientPlaybackTest {
     }
 
     @Test
+    fun `picking a burned subtitle again after another one stores it again`() = runTest {
+        val puts = mutableListOf<String?>()
+        val media = """[{"id":7,"container":"mkv","Part":[{"id":99,"key":"/library/parts/99/file.mkv","exists":true,"accessible":true,"Stream":[
+            {"streamType":1,"id":300,"codec":"h264"},
+            {"streamType":3,"id":401,"index":1,"codec":"ass","languageCode":"eng","selected":true},
+            {"streamType":3,"id":402,"index":2,"codec":"ass","languageCode":"swe"}]}]}]"""
+        var reads = 0
+        val client = testPlexClient({ request ->
+            when {
+                request.path == "/library/metadata/42" -> jsonResponse(metadataBody(media)).also { reads++ }
+                request.path == decisionPath -> jsonResponse(decisionBody())
+                request.method == HttpMethod.Put -> jsonResponse("", 200).also { puts += request.query("subtitleStreamID") }
+                else -> unexpected()
+            }
+        })
+        suspend fun play(streamId: Int, language: String) =
+            client.getPlaybackInitialization(options(preferredSubtitleTrack = SubtitlePreference.Track(language = language, codec = "ass", sourceStreamId = streamId)))
+
+        play(401, "eng")
+        play(402, "swe")
+        play(402, "swe")
+        play(401, "eng")
+
+        assertEquals(1, reads, "the item's row answers every start")
+        assertEquals(listOf<String?>("402", "401"), puts)
+    }
+
+    @Test
     fun `tokenless transcode still sidecars the external subtitle file`() = runTest {
         val client = testPlexClient(
             { request ->
@@ -649,6 +678,22 @@ class PlexClientPlaybackTest {
 
         assertEquals("Transcode", run.result.playMethod)
         assertFalse("hevc" in run.decisions.single().query("X-Plex-Client-Profile-Extra")!!)
+    }
+
+    @Test
+    fun `vc1 plays from the file until it is refused itself`() = runTest {
+        suspend fun run(codec: String, vararg refused: String) = initializeCappedPlayback(
+            TranscodeQualityPreset.ORIGINAL,
+            bitrateKbps = 25000,
+            height = 1080,
+            videoCodec = codec,
+            environment = PlexClientEnvironment(isVideoCodecRefused = VideoCodecSupport(refused = refused.toList())::refuses),
+        ).result.playMethod
+
+        assertEquals("DirectPlay", run("vc1"))
+        assertEquals("DirectPlay", run("vc1", "av1", "hevc"))
+        assertEquals("Transcode", run("vc1", "vc1"))
+        assertEquals("DirectPlay", run("wmv3", "vc1"))
     }
 
     @Test

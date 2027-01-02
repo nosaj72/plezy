@@ -1,5 +1,8 @@
 import SwiftUI
 import PlezyKit
+#if os(tvOS)
+import UIKit
+#endif
 
 /// Search across the servers (`SearchStore`): on iPad and the Mac the header row's field (a glass capsule with
 /// the search symbol, a spinner while a search runs and, holding text, Clear; focused as the screen opens and on ⌘F,
@@ -14,8 +17,9 @@ import PlezyKit
 /// prompt; while the first answer comes, a spinner; then no results, or the failure with Retry. Partial and failed
 /// searches show as toasts. VoiceOver says what each search found as it lands (`landed`), its focus left in the field.
 /// On Apple TV the system's keyboard's Search scrolls the first result to the middle and
-/// focuses it once it shows (`focusFirstResult`). On iPad and the Mac the field is `SearchField`: a keyboard's Escape in it
-/// empties it, empty it goes on to the shell; a keyboard's Down goes to the kind filter or the first result (`fieldDown`).
+/// focuses it once it shows (`focusFirstResult`), and Menu on a result or the filter goes back to the field. On iPad and
+/// the Mac the field is `SearchField`: a keyboard's Escape in it empties it, empty it goes on to the shell; a keyboard's
+/// Down goes to the kind filter or the first result (`fieldDown`).
 struct SearchScreen: View {
     let app: AppModel
 
@@ -23,6 +27,10 @@ struct SearchScreen: View {
     #if os(tvOS)
     /// The system search field's text.
     @State private var query: String
+    /// The text the field last told the store: where the store holds another, a link set it.
+    @State private var told: String
+    /// Menu on a result or the filter: they let go of focus for the field to take it (`focusField`).
+    @State private var toField = false
     #endif
     @State private var message: String?
     @FocusState private var focus: String?
@@ -39,7 +47,9 @@ struct SearchScreen: View {
         let model = StoreModel(app.session.search(route: route)) { $0.state }
         _model = State(initialValue: model)
         #if os(tvOS)
-        _query = State(initialValue: model?.state.state.query ?? "")
+        let query = model?.state.state.query ?? ""
+        _query = State(initialValue: query)
+        _told = State(initialValue: query)
         #endif
     }
 
@@ -65,9 +75,19 @@ struct SearchScreen: View {
                     }
                 }
                 .onChange(of: focus) { _, key in if key != nil, key == landedFocus { landedFocus = nil } }
-                // ⌘F (`AppCommands`): the field.
+                // ⌘F (`AppCommands`), a link without text: the field.
                 .task {
-                    for await _ in model.store.fieldFocusRequests { focus = Self.fieldKey }
+                    #if os(iOS)
+                    // iPhone's takes them itself (`SystemSearchField`).
+                    if SystemSearchField.shown { return }
+                    #endif
+                    for await _ in model.store.fieldFocusRequests {
+                        #if os(tvOS)
+                        leaveForField()
+                        #else
+                        focus = Self.fieldKey
+                        #endif
+                    }
                 }
         }
     }
@@ -80,8 +100,21 @@ struct SearchScreen: View {
             results(model, state)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // Out of focus's reach, looking as they do: `disabled` would draw them dimmed for that frame.
+        .allowsHitTesting(!toField)
         .searchable(text: $query, prompt: Text(T.shared.search.hint))
-        .onChange(of: query) { _, text in model.store.setQuery(value: text) }
+        // Menu on a result or the filter: back to the field. Around the search's container, which hands Menu on.
+        .onExitCommand(perform: focus == nil ? nil : { leaveForField() })
+        .onDisappear { toField = false }
+        .onChange(of: query) { _, text in
+            told = text
+            model.store.setQuery(value: text)
+        }
+        .onChange(of: state.query) {
+            // The store's own state: the mirror may still show an earlier text typed.
+            let text = model.store.state.value.query
+            if text != told { query = text }
+        }
         // The query first: the `onChange` of the last key typed can run after the submit.
         .onSubmit(of: .search) {
             model.store.setQuery(value: query)
@@ -107,6 +140,38 @@ struct SearchScreen: View {
         #endif
         #endif
     }
+
+    #if os(tvOS)
+    /// Focus from a result or the filter to the field, once they are drawn out of focus's reach (else the search's focus
+    /// lands back on the filter), unless the screen went meanwhile.
+    private func leaveForField() {
+        withAnimation(nil) { toField = true } completion: {
+            guard toField else { return }
+            Self.focusField()
+            toField = false
+        }
+    }
+
+    /// Moves focus to the system search field: SwiftUI has no focus binding for it on tvOS, so its search controller (the
+    /// search bar's) updates its focus, which lands on the field's keyboard.
+    private static func focusField() {
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        guard let window = windows.first(where: \.isKeyWindow) else { return }
+        var responder: UIResponder? = searchBar(in: window)
+        while let current = responder, !(current is UISearchController) { responder = current.next }
+        guard let controller = responder as? UISearchController else { return }
+        controller.setNeedsFocusUpdate()
+        controller.updateFocusIfNeeded()
+    }
+
+    private static func searchBar(in view: UIView) -> UISearchBar? {
+        if let bar = view as? UISearchBar { return bar }
+        for sub in view.subviews {
+            if let bar = searchBar(in: sub) { return bar }
+        }
+        return nil
+    }
+    #endif
 
     #if !os(tvOS)
     /// iPad and the Mac: the header row's field (`SearchField`) and the kind filter beside it.
@@ -227,14 +292,15 @@ struct SearchScreen: View {
                 EmptyStateView(message: T.shared.messages.noResultsFound, systemImage: "magnifyingglass")
                     .accessibilityIdentifier("search.empty")
             case .failed where state.sessionExpired != nil:
-                // Retry can't help an expired sign-in: say so, naming the server, and offer it again, focused as Retry is.
+                // Retry can't help an expired sign-in: say so, naming the server, and offer it again.
                 ErrorStateView(
                     message: state.sessionExpired ?? "", title: T.shared.search.sessionExpired, systemImage: "lock",
-                    retryLabel: T.shared.connections.signInAgain, retrySystemImage: nil, onRetry: { app.session.signInAgain() }
+                    retryLabel: T.shared.connections.signInAgain, retrySystemImage: nil, focusesRetry: false,
+                    onRetry: { app.session.signInAgain() }
                 )
                 .accessibilityIdentifier("search.sessionExpired")
             case .failed:
-                ErrorStateView(message: T.shared.explore.searchFailed, onRetry: model.store.refresh)
+                ErrorStateView(message: T.shared.explore.searchFailed, focusesRetry: false, onRetry: model.store.refresh)
                     .accessibilityIdentifier("search.failed")
             default:
                 EmptyStateView(message: T.shared.search.enterTitleActorOrKeyword, systemImage: "magnifyingglass")
@@ -355,6 +421,11 @@ struct SystemSearchField: ViewModifier {
             .onAppear { if shows { active = true } }
             .task {
                 for await destination in app.navigator.reselected where destination == .search { active = true }
+            }
+            // A link without text (`SearchStore.focusField`).
+            .task(id: shows) {
+                guard shows else { return }
+                for await _ in model.store.fieldFocusRequests { active = true }
             }
             .onChange(of: query) { _, text in
                 sent.append(text)
@@ -492,7 +563,8 @@ private struct SearchPersonRow: View {
         let row = ListRowLayout.companion
         let layout = row.of(density: density, shape: .poster)
         let avatar = layout.artworkWidth * 0.6 * unit
-        SearchRowButton(id: "search.person.\(result.key)", label: result.name, value: result.credit ?? "", action: action) {
+        let said = [result.credit, result.source].compactMap(\.self).joined(separator: T.shared.detail.listSeparator)
+        SearchRowButton(id: "search.person.\(result.key)", label: result.name, value: said, action: action) {
             HStack(alignment: .center, spacing: row.ARTWORK_GAP * unit) {
                 ZStack {
                     Palette.surfaceContainerHighest

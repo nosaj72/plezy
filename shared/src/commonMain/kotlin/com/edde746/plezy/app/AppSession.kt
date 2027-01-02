@@ -1,10 +1,14 @@
 package com.edde746.plezy.app
 
 import com.edde746.plezy.downloads.DownloadOfflineWatchItems
+import com.edde746.plezy.importer.forgetEarlierReleaseCredentials
+import com.edde746.plezy.importer.retireRefused
 import com.edde746.plezy.model.FormFactor
+import com.edde746.plezy.catalog.ConfinedCatalogSource
 import com.edde746.plezy.catalog.matching.CatalogLibraryMatcher
 import com.edde746.plezy.catalog.matching.libraryCopyLookup
 import com.edde746.plezy.catalog.CatalogItem
+import com.edde746.plezy.catalog.CatalogRowId
 import com.edde746.plezy.catalog.CatalogSource
 import com.edde746.plezy.catalog.CatalogSourceId
 import com.edde746.plezy.catalog.FribbIndexSource
@@ -24,6 +28,7 @@ import com.edde746.plezy.livetv.LiveTvLaunchResult
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.links.AppLinks
 import com.edde746.plezy.links.DeepLink
+import com.edde746.plezy.links.PlayLinkFailure
 import com.edde746.plezy.links.PlayLinkResolution
 import com.edde746.plezy.links.PlayLinkResolver
 import com.edde746.plezy.model.LibraryChangeEvent
@@ -49,6 +54,7 @@ import com.edde746.plezy.playback.queue.PlayQueueLauncher
 import com.edde746.plezy.playback.report.reportExternalPlayback
 import com.edde746.plezy.playback.players.ExternalLaunchOutcome
 import com.edde746.plezy.playback.players.ExternalPlaybackEnded
+import com.edde746.plezy.playback.report.OfflineProgressQueue
 import com.edde746.plezy.playback.players.ExternalPlayerService
 import com.edde746.plezy.music.MusicPlaybackStatus
 import com.edde746.plezy.playback.session.PlayRequest
@@ -113,9 +119,13 @@ import com.edde746.plezy.presentation.browse.MenuEntryProvider
 import com.edde746.plezy.presentation.browse.MenuMessage
 import com.edde746.plezy.music.MusicPlayContext
 import com.edde746.plezy.music.MusicPlayContextKind
+import com.edde746.plezy.backend.localizedErrorReason
+import com.edde746.plezy.model.MediaPlaylist
+import kotlinx.coroutines.CancellationException
 import com.edde746.plezy.playback.queue.fetchAllPlaylistItems
 import com.edde746.plezy.presentation.browse.QueueLaunch
 import com.edde746.plezy.presentation.playlists.PlaylistDetailStore
+import com.edde746.plezy.presentation.browse.detailRouteOf
 import com.edde746.plezy.presentation.browse.hubKey
 import com.edde746.plezy.presentation.browse.spoilerCardUi
 import com.edde746.plezy.presentation.browse.toCardUi
@@ -130,7 +140,9 @@ import com.edde746.plezy.presentation.home.librariesAnswer
 import com.edde746.plezy.presentation.home.remembered
 import com.edde746.plezy.presentation.home.shortcut
 import com.edde746.plezy.presentation.home.shortcutsSettled
+import com.edde746.plezy.presentation.libraries.HeldLibraries
 import com.edde746.plezy.presentation.libraries.LibrariesScreenStore
+import com.edde746.plezy.presentation.libraries.libraryListEntries
 import com.edde746.plezy.presentation.libraries.LibraryPlayRequest
 import com.edde746.plezy.presentation.navigation.KnownLiveTv
 import com.edde746.plezy.presentation.navigation.LiveTvOffer
@@ -162,7 +174,7 @@ import com.edde746.plezy.presentation.seerr.SeerrConnectStore
 import com.edde746.plezy.presentation.seerr.SeerrRequestStore
 import com.edde746.plezy.presentation.seerr.SeerrPersonStore
 import com.edde746.plezy.presentation.seerr.SeerrSettingsStore
-import com.edde746.plezy.presentation.seerr.seerrRequestBlock
+import com.edde746.plezy.presentation.seerr.seerrRequestOffer
 import com.edde746.plezy.presentation.supporter.AppIconPickerStore
 import com.edde746.plezy.presentation.supporter.SupporterSheetStore
 import com.edde746.plezy.presentation.settings.AccountPreferenceAccount
@@ -227,6 +239,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.first
@@ -235,7 +248,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import com.edde746.plezy.presentation.metadata.MetadataEditDeps
@@ -246,6 +261,7 @@ import com.edde746.plezy.settings.AccountPreferencesController
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import com.edde746.plezy.settings.PreferencesAccount
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.collectLatest
 
 /**
@@ -337,6 +353,9 @@ class AppSession(
 
     private val mutablePrimed = MutableStateFlow(true)
 
+    /** Out of sight, or back without the return having settled whether a profile must be picked: links wait. */
+    private val away = MutableStateFlow(false)
+
     /**
      * The start is over and the main screen shows (set by [RootSession] as it shows the main screen; a development
      * session is primed from the start): links and returns from the background act only then.
@@ -396,13 +415,17 @@ class AppSession(
         graph.http,
         graph.secrets,
         scope,
-        plexToken = { activePlexToken()?.token },
+        plexToken = { profileId -> profiles.profiles.value.firstOrNull { it.id == profileId }?.let { plexToken(it)?.token } },
         language = { plexLanguageCode(T.locale) },
         dispatcher = graph.requestDispatcher,
+        deletes = graph.secretDeletes,
+        onSessionChange = { key -> graph.data.db.write { retireRefused { it == key } } },
     )
 
     /** Removing profiles, connections and accounts with their downloads and integrations. */
-    private val removal = ProfileRemoval(profiles, graph.data, downloads?.controller, seerr)
+    private val removal = ProfileRemoval(profiles, graph.data, downloads?.controller, seerr) {
+        graph.earlierRelease?.let { forgetEarlierReleaseCredentials(it) }
+    }
 
     private val catalog = CatalogSources(
         trackerBindings = profiles.activeId.flatMapLatest { id -> id?.let(graph.trackers.accounts::bindings) ?: flowOf(emptyList()) },
@@ -468,7 +491,7 @@ class AppSession(
     )
 
     /** Home's chip row of the active profile's libraries, kept per profile across launches for Home's first frame. */
-    private val libraryRow = KnownLibraryRow(
+    internal val libraryRow = KnownLibraryRow(
         profiles.activeId.stateIn(scope, SharingStarted.Eagerly, profiles.active.value?.id),
         combine(servers.libraries.state, servers.hiddenLibraries.state, servers.store.state, profiles.bindState, ::librariesAnswer)
             .stateIn(
@@ -549,8 +572,8 @@ class AppSession(
      * Home's library row show whole from their first frame; or once a PIN is asked, which shows over the app.
      */
     private suspend fun awaitEntry() {
-        val id = profiles.active.value?.id ?: return
-        awaitScreensFor(id)
+        if (profiles.active.value == null) return
+        awaitRestart()
         combine(availability, servers.libraries.state, servers.store.state, profiles.bindState, onboarding.pin.request) { availability, libraries, servers, bind, pin ->
             val noServer = !bind.unsettled && !servers.hasConnectedServers
             pin != null || availability.decided && (noServer || shortcutsSettled(libraries, servers, bind))
@@ -560,24 +583,75 @@ class AppSession(
     /** The shell is offline ([ShellAvailability.offline]). */
     val offline: Boolean get() = availability.value.offline
 
-    private val mutableProfileSession = MutableStateFlow(0)
-
     /**
-     * Counts the active profile's changes: the UIs key the app's screens on it, so a switch starts every screen anew for
-     * the new profile ([PlezyNavigator.restart]), as a fresh start would.
+     * The screens: [profileId]'s once [ready], the session's first profile's, then each one's the active profile changes
+     * to, once restarted; until then they restart for it, [replacing] another profile's. [session] counts the restarts.
      */
-    val profileSession: StateFlow<Int> = mutableProfileSession.asStateFlow()
+    private class Screens(val profileId: String?, val ready: Boolean, val replacing: Boolean, val session: Int)
 
-    /** The profile whose screens are up: the session's first one, then each switched to once its screens restarted. */
-    private val screensProfile = MutableStateFlow<String?>(null)
+    private val screens = MutableStateFlow(Screens(null, ready = false, replacing = false, session = 0))
+
+    private val mutableProfileSession = MutableStateFlow(ProfileSession(0, covered = false, failed = false))
+
+    /** The screens' last restart failed: they stay covered until [retryRestart] or the next change of the profile. */
+    private val restartFailed = MutableStateFlow(false)
 
     /**
-     * Returns once the screens are [profileId]'s. A switch's restart ([PlezyNavigator.restart]) comes after
+     * The app's screens' profile session ([ProfileSession]): its count, on which the UIs key the app's screens, so a
+     * switch starts every screen anew for the new profile ([PlezyNavigator.restart]) as a fresh start would, and whether
+     * "Switching profile…" covers them: from a switch's commit (its PIN accepted, [ProfileServices.switching]) away from
+     * a profile, until the switch has returned and the screens are the active profile's, the new one's or, after a
+     * rollback, those of the one restored.
+     */
+    val profileSession: StateFlow<ProfileSession> = mutableProfileSession.asStateFlow()
+
+    private fun publishSession() {
+        val shown = screens.value
+        val active = profiles.active.value?.id
+        // The active profile changed and the restart hasn't marked itself yet: the screens are another profile's.
+        val behind = active != null && shown.profileId != null && shown.profileId != active
+        val failed = restartFailed.value
+        mutableProfileSession.value = ProfileSession(
+            shown.session,
+            covered = failed || profiles.switching.value || behind || shown.replacing && !shown.ready,
+            failed = failed,
+        )
+    }
+
+    /** Restarts the screens for the active profile again after their restart failed ([ProfileSession.failed]). */
+    fun retryRestart() {
+        if (restartFailed.compareAndSet(expect = true, update = false)) publishSession()
+    }
+
+    /**
+     * Returns once the screens have restarted for the active profile, whichever it is by then; a switch may still cover
+     * them: what it switched from closes under it ([Onboarding.profileChosen]).
+     */
+    private suspend fun awaitRestart() {
+        combine(screens, profiles.activeId) { shown, active -> shown.ready && shown.profileId == active }.first { it }
+    }
+
+    /**
+     * Returns once the screens are the active profile's and no switch covers them: true when that is [profileId], false
+     * when another profile took its place. A switch's restart ([PlezyNavigator.restart]) comes after
      * [ProfileServices.switchProfile] returns, so a screen opened right after a switch waits here first, or the restart
      * takes it off again.
      */
-    suspend fun awaitScreensFor(profileId: String) {
-        screensProfile.first { it == profileId }
+    suspend fun awaitScreensFor(profileId: String): Boolean {
+        val shown = combine(screens, mutableProfileSession, profiles.activeId) { shown, session, active ->
+            shown.takeIf { it.ready && !session.covered && it.profileId == active }
+        }.filterNotNull().first()
+        return shown.profileId == profileId
+    }
+
+    /** Counts the profile switches ([sameProfile]). */
+    private var switches = 0
+
+    /** Whether the profile active now has been the active one ever since: a screen made for it asks before it saves. */
+    private fun sameProfile(): () -> Boolean {
+        val profileId = profiles.active.value?.id
+        val since = switches
+        return { switches == since && profiles.active.value?.id == profileId }
     }
 
     init {
@@ -587,31 +661,35 @@ class AppSession(
             // then (a URL's) plays on over the screens started anew.
             profiles.hydrated.first { it }
             var last = profiles.active.value?.id
-            screensProfile.value = last
-            profiles.activeId.drop(1).collect { id ->
+            screens.value = Screens(last, ready = true, replacing = false, session = 0)
+            publishSession()
+            // A newer change drops a restart still waiting: no screens of a profile no longer active come up.
+            profiles.activeId.drop(1).collectLatest { id ->
                 val fromNone = last == null
                 last = id
-                // One Plex Home user's cached answers never serve the next.
-                graph.data.apiCache.clearVolatile()
-                closeRatingSheet()
-                // A play still opening was the last profile's: it opens nothing in this one's screens.
-                if (!fromNone) playbacks.stop()
-                // The new profile's chrome shows once its destinations are decided and its Home's chip row is known:
-                // the screens restart for it then. The sign-in's or required picker's flow belongs to no profile: it
-                // stays, to enter the app ([Onboarding]).
-                availability.first { it.decided }
-                libraryRow.awaitKnown()
-                val gated = navigator.gated
-                navigator.restart { gated || it is Route.ProfilePicker || fromNone && it == Route.Player }
-                mutableProfileSession.value++
-                screensProfile.value = id
+                switches++
+                // Marked before anything suspends: from here the screens restart for [id].
+                val session = screens.value.session
+                screens.value = Screens(id, ready = false, replacing = id != null && (!fromNone || screens.value.replacing), session)
+                restartFailed.value = false
+                publishSession()
+                // A failure ends this attempt alone (reported by the scope's failure boundary), its screens covered,
+                // until a retry ([retryRestart]) or the next change of the profile restarts them again.
+                while (true) {
+                    supervisorScope { launch { restartScreens(id, fromNone, session) }.join() }
+                    if (screens.value.ready) break
+                    restartFailed.value = true
+                    publishSession()
+                    restartFailed.first { !it }
+                }
             }
         }
+        scope.launch { combine(profiles.switching, profiles.activeId) { _, _ -> }.collect { publishSession() } }
         scope.launch {
             // A rebind of the profile already bound settling: the screens load again.
             val settles = RebindSettles()
-            combine(profiles.activeId, profiles.bindState.map { it.binding }, ::Pair).distinctUntilChanged().collect { (id, binding) ->
-                if (settles.onState(id, binding)) invalidateScreens()
+            combine(profiles.activeId, profiles.bindState, ::Pair).collect { (id, bind) ->
+                if (settles.onState(id, bind.binding, bind.awaitsPick)) invalidateScreens()
             }
         }
     }
@@ -638,6 +716,26 @@ class AppSession(
             else -> return false
         }
         return true
+    }
+
+    /**
+     * Closes what the screens ask over the app, unanswered: at a profile switch, so nothing of it runs as the next
+     * profile, and as a link shows another screen.
+     */
+    private fun closePrompts() {
+        closeRatingSheet()
+        mediaActions.dismiss()
+        mediaActions.menu.dismiss()
+        mediaActions.menu.closePrompt()
+        metadata.quickTagDone()
+        metadata.dismissUnmatch()
+        userMenu.dismissConfirm()
+        castSender.closePicker()
+        serverTasks.close()
+        downloads?.let {
+            it.dialogs.abandon()
+            it.warning.dismiss()
+        }
     }
 
     /** A same-profile rebind settled: cached answers, libraries, downloads' metadata and the content tabs load again. */
@@ -689,6 +787,8 @@ class AppSession(
     fun liveTv(route: Route, use24HourClock: Boolean): LiveTvScreen? {
         if (route != Route.LiveTv) return null
         return navigator.retain(route, {
+            // The favourites' order is the profile's whose screen this is: a save that waits for the servers outlives a switch.
+            val profileScope = profiles.active.value?.id?.let(::profileUserScope)
             LiveTvScreen(
                 servers = liveTvServerStandIns(servers.store.liveTvServers()),
                 serverEntries = servers.store.state.map { it.liveTvServers },
@@ -698,11 +798,12 @@ class AppSession(
                 appForeground = graph.foreground,
                 favoritesOnly = liveTvDefaultFavorites.value,
                 loadFavoriteOrder = {
-                    profiles.active.value?.let { graph.data.profileSettings.value(profileUserScope(it.id), ProfileSettings.liveTvFavoriteOrder) }.orEmpty()
+                    profileScope?.let { graph.data.profileSettings.value(it, ProfileSettings.liveTvFavoriteOrder) }.orEmpty()
                 },
                 saveFavoriteOrder = { order ->
-                    profiles.active.value?.let { graph.data.profileSettings.set(profileUserScope(it.id), ProfileSettings.liveTvFavoriteOrder, order) }
+                    profileScope?.let { graph.data.profileSettings.set(it, ProfileSettings.liveTvFavoriteOrder, order) }
                 },
+                isCurrent = sameProfile(),
                 isTv = appearance.value.tv || platform.appleTv,
                 use24HourClock = use24HourClock,
                 parentScope = scope,
@@ -761,13 +862,16 @@ class AppSession(
     }
 
     /**
-     * The View All grid's store of an Explore shelf, kept while its route is on a stack; null while Explore is on no
-     * stack or no longer shows the shelf (its source was switched), or for a route on no stack.
+     * The View All grid's store of an Explore shelf, kept while its route is on a stack, also once Explore no longer
+     * shows the shelf; null when Explore didn't show it as it opened, or for a route on no stack.
      */
     fun exploreRow(route: Route.ExploreRow): ExploreRowStore? {
+        (navigator.retained(route) as ExploreRowStore?)?.let { return it }
         val explore = explore(Route.Explore) ?: return null
+        val source = explore.activeSource ?: return null
         val row = (explore.state.value.body as? ExploreBody.Rows)?.rows?.firstOrNull { it.hub.id == route.hubId } ?: return null
-        return navigator.retain(route, { ExploreRowStore(row, explore::loadAll, scope) }, ExploreRowStore::release)
+        val changes = if (row.row == CatalogRowId.WATCHLIST) source.watchlistMutations else emptyFlow()
+        return navigator.retain(route, { ExploreRowStore(row, { explore.loadAll(it, source) }, scope, changes) }, ExploreRowStore::release)
     }
 
     /**
@@ -779,6 +883,8 @@ class AppSession(
             libraries = servers.libraries,
             hidden = servers.hiddenLibraries,
             prefs = graph.data.libraryPrefs,
+            profileId = profiles.active.value?.id,
+            activeProfileId = { profiles.active.value?.id },
             settings = graph.data.deviceSettings,
             clientFor = { library -> ServerId.tryParse(library.serverId)?.let(servers.manager::client)?.let(libraryClient) },
             libraryEvents = servers.libraryContent.events,
@@ -810,6 +916,7 @@ class AppSession(
                 val server = ServerId.tryParse(library.serverId)
                 server != null && isAdminActionAllowed(servers.manager.isOwnerOrAdmin(server), library.backend, profiles.active.value)
             },
+            sessionExpired = servers.store.state.map { state -> state.authErrorServers.map { it.displayName } },
             notify = mediaActions.menu::show,
             parentScope = scope,
             titledBackdrops = titledBackdrops.state,
@@ -832,6 +939,51 @@ class AppSession(
         shell.selectLibrary(globalKey, standsFor?.globalKey)
     }
 
+    /** Starts the screens anew for [id], the active profile now, as screens [session] + 1. */
+    private suspend fun restartScreens(id: String?, fromNone: Boolean, session: Int) {
+        closePrompts()
+        // A play still opening was the last profile's: it opens nothing in this one's screens.
+        if (!fromNone) playbacks.stop()
+        // One Plex Home user's cached answers never serve the next.
+        graph.data.apiCache.clearVolatile()
+        // The new profile's chrome shows once its destinations are decided and its Home's chip row is known: the screens
+        // restart for it then. The sign-in's or required picker's flow belongs to no profile: it stays, to enter the app
+        // ([Onboarding]).
+        availability.first { it.decided }
+        libraryRow.awaitKnown()
+        val gate = if (navigator.gated) navigator.backStack.value else emptyList()
+        navigator.restart { it in gate || it is Route.ProfilePicker || fromNone && it == Route.Player }
+        screens.value = Screens(id, ready = true, replacing = false, session = session + 1)
+        publishSession()
+    }
+
+    /** The screens are the active profile's, restarted for it. */
+    private fun screensAreActive(): Boolean = screens.value.let { it.ready && it.profileId == profiles.active.value?.id }
+
+    /**
+     * What a hold on the phone bar's Libraries item lists, read as it happens: the visible libraries as Libraries' own
+     * picker lists them, and the one Libraries shows (before it has shown one, the one it opens on: the saved library
+     * while visible, else the first). Null where the hold opens nothing: offline, while the library list loads, until a
+     * profile switch has reached the screens (the list is still the last profile's), and with no visible library.
+     */
+    suspend fun heldLibraries(): HeldLibraries? {
+        if (shell.state.value.offline || !screensAreActive()) return null
+        val same = sameProfile()
+        val hidden = servers.hiddenLibraries
+        hidden.ensureInitialized()
+        val list = servers.libraries.state.value
+        if (!list.hasLoaded) return null
+        val visible = list.libraries.filter { it.globalKey !in hidden.hiddenLibraryKeys }
+        if (visible.isEmpty()) return null
+        val shown = (navigator.retained(Route.Libraries) as LibrariesScreenStore?)?.state?.value?.selected?.globalKey
+            ?: graph.data.libraryPrefs.selectedLibraryKey()?.takeIf { key -> visible.any { it.globalKey == key } }
+            ?: visible.first().globalKey
+        val entries = libraryListEntries(visible, graph.data.deviceSettings.value(AppSettings.groupLibrariesByServer))
+        // Gone offline meanwhile, or a switch began (the list is then the last profile's).
+        if (shell.state.value.offline || !same() || !screensAreActive()) return null
+        return HeldLibraries(entries, shown)
+    }
+
     /**
      * The catalog detail screen's store, kept while its route is on a stack, around the [host] its first call gives; null
      * for a route on no stack. The connected trackers score the title, except the one whose catalog it came from.
@@ -845,7 +997,7 @@ class AppSession(
                 sources = catalog.state,
                 watchlistCandidates = catalog.watchlistCandidates,
                 seerrPermissions = seerr.permissions,
-                seerrRequestBlock = { kind, tmdbId -> seerr.client.value?.let { seerrRequestBlock(it, kind, tmdbId) } },
+                seerrRequestOffer = { kind, tmdbId -> seerr.client.value?.let { seerrRequestOffer(it, kind, tmdbId) } },
                 seerrRequested = seerrRequested,
                 matchLibrary = matcher::match,
                 expectedServerIds = { matcher.expectedServerIds },
@@ -881,7 +1033,7 @@ class AppSession(
     private fun trackerCatalogSource(binding: TrackerBinding): CatalogSource {
         val provider = binding.provider
         val fribb = FribbIndexSource { graph.animeMappings.indexes().fribb }
-        return when (provider) {
+        val source = when (provider) {
             is TraktProvider -> TraktCatalogSource(provider.client(binding.credentials))
             is SimklProvider -> SimklCatalogSource(provider.client(binding.credentials), provider::publicData)
             is MdblistProvider -> MdblistCatalogSource(provider.client(binding.credentials))
@@ -889,6 +1041,7 @@ class AppSession(
             is AnilistProvider -> AnilistCatalogSource(provider.client(binding.credentials), fribb)
             else -> error("${binding.service.id} has no catalog source")
         }
+        return ConfinedCatalogSource(source, graph.requestDispatcher)
     }
 
     /** A catalog card's menu around [host]; an entry's work runs in the session, outliving the menu it was picked in. */
@@ -932,12 +1085,16 @@ class AppSession(
     )
 
     /** The Seerr connect screen's store, kept while its route is on a stack; null for a route on no stack. */
-    fun seerrConnect(route: Route.SeerrConnect): SeerrConnectStore? =
-        navigator.retain(route, { SeerrConnectStore(seerr, scope) }, SeerrConnectStore::release)
+    fun seerrConnect(route: Route.SeerrConnect): SeerrConnectStore? {
+        val profileId = profiles.active.value?.id ?: return null
+        return navigator.retain(route, { SeerrConnectStore(seerr, profileId, scope) }, SeerrConnectStore::release)
+    }
 
     /** The Seerr settings screen's store, kept while its route is on a stack; null for a route on no stack. */
-    fun seerrSettings(route: Route.SeerrSettings): SeerrSettingsStore? =
-        navigator.retain(route, { SeerrSettingsStore(seerr, scope) }, SeerrSettingsStore::release)
+    fun seerrSettings(route: Route.SeerrSettings): SeerrSettingsStore? {
+        val profileId = profiles.active.value?.id ?: return null
+        return navigator.retain(route, { SeerrSettingsStore(seerr, profileId, scope) }, SeerrSettingsStore::release)
+    }
 
     /**
      * External players ([ExternalPlayerService]): plays hand off to the selected one while `use_external_player` is on;
@@ -947,16 +1104,30 @@ class AppSession(
         // A result reported after a restart or a profile switch waits for its launch's profile, and its server online.
         val online: suspend (String, String?) -> MediaBackend? = { id, profileId ->
             ServerId.tryParse(id)?.let { serverId ->
-                combine(servers.profiles.active, servers.store.state) { profile, state ->
-                    (profileId == null || profile?.id == profileId) && serverId in state.onlineServerIds
+                // Once that profile's own bind settled: until then the server's client may be the last profile's.
+                combine(servers.profiles.active, servers.store.state, servers.profiles.bindState) { _, state, _ ->
+                    (profileId == null || servers.profiles.areOf(profileId)) && serverId in state.onlineServerIds
                 }.first { it }
                 servers.store.client(serverId)
             }
         }
-        // Where each external playback stopped goes to its server (or the offline queue).
+        // Where each external playback stopped goes to its server (or the offline queue), and a watch to the trackers
+        // of the profile it was launched as, though another is active by the time its server took it.
         val record: suspend (ExternalPlaybackEnded) -> Unit = { ended ->
+            val trackers = ended.profileId?.let(graph.trackers.profileWatchMarks::forProfile) ?: servers.trackerMarks
+            // Progress the server can't take is queued as the launch's profile's, though another is active by now (a
+            // switch while the item was fetched again after a restart).
+            val serverId = ServerId.tryParse(ended.item.serverId)
+            val queue = if (ended.profileId == null || serverId == null) {
+                servers.offlineProgress
+            } else {
+                val owner = servers.offlineWatchSync.owner(serverId, ended.profileId, ended.backend)
+                OfflineProgressQueue { server, itemId, viewOffsetMs, durationMs, watchRecorded, trackersTold ->
+                    servers.offlineWatchSync.queueProgressUpdate(server, itemId, viewOffsetMs, durationMs, watchRecorded, trackersTold, owner)
+                }
+            }
             reportExternalPlayback(
-                ended.result, ended.item, ended.backend, servers.watchStates, servers.trackerMarks, scope, servers.offlineProgress,
+                ended.result, ended.item, ended.backend, servers.watchStates, trackers, scope, queue,
                 ended.mediaSourceId, ended.partTimeline,
             )
         }
@@ -981,7 +1152,7 @@ class AppSession(
         accountPreferences = accountPreferences,
         titleCard = { item -> item.spoilerCardUi(ServerId.tryParse(item.serverId)?.let(servers.store::client), cardOptions.value) },
         titleCardChanges = flow { emitAll(cardChanges) },
-    )
+    ).also { servers.manager.beforeClose = it::awaitEnded }
 
     init {
         scope.launch {
@@ -1008,7 +1179,7 @@ class AppSession(
         val accounts = resolution.accounts.map { account ->
             val source = when (val connection = account.connection) {
                 is PlexAccountConnection -> PlexAccountPreferencesSource(servers.profiles.plexAuth(), checkNotNull(account.plexToken))
-                is JellyfinConnection -> (servers.manager.client(connection.serverId) as? JellyfinClient)?.let(::JellyfinAccountPreferencesSource)
+                is JellyfinConnection -> (servers.manager.mediaBrowserClient(connection.id) as? JellyfinClient)?.let(::JellyfinAccountPreferencesSource)
                 else -> null
             }
             AccountPreferenceAccount(account.target, source)
@@ -1030,6 +1201,8 @@ class AppSession(
      */
     fun play(request: PlayRequest) {
         links.cancel()
+        // Asked for before the profile picker came up: nothing of it starts without the pick.
+        if (playbacks.heldForProfile.value) return
         if (cast.takes(request)) return
         playbacks.play(watch.roomOwned(request))
     }
@@ -1073,6 +1246,12 @@ class AppSession(
     init {
         val hub = graph.trackers
         scope.launch { profiles.activeId.collect(hub::onActiveProfileChanged) }
+        scope.launch {
+            hub.accounts.expired.collect { expired ->
+                if (profiles.active.value?.id?.let(::profileUserScope) != expired.scope) return@collect
+                notify(T.connections.sessionExpiredOne(TrackerServicesStore.name(expired.service)), isError = true)
+            }
+        }
         // Queued tracker writes replay when the app comes back to the front and when the network returns.
         scope.launch { graph.foreground.drop(1).filter { it }.collect { hub.onForeground() } }
         scope.launch { graph.network.map { it.online }.distinctUntilChanged().drop(1).filter { it }.collect { hub.onNetworkRestored() } }
@@ -1083,8 +1262,10 @@ class AppSession(
             plexCatalog = { catalogSources.value.connected.firstOrNull { it.id == CatalogSourceId.PLEX } },
             beforeSwitch = ::leaveProfile,
             screensFor = ::awaitScreensFor,
-            entered = { primed && navigator.backStack.value.none { it == Route.SignIn || it == Route.ProfilePicker(required = true) } },
-            enteredChanges = merge(mutablePrimed, navigator.backStack),
+            entered = { primed && !away.value && navigator.backStack.value.none { it == Route.SignIn || it is Route.ProfilePicker && it.required } },
+            picking = { !away.value && navigator.pickerCovers },
+            picked = { onboarding.profilePickedByLink() },
+            enteredChanges = merge(mutablePrimed, away, navigator.backStack),
             launch = ::launchLink,
             externalPlayerReturn = { url -> externalPlayers?.handleCallbackUrl(url) },
         )
@@ -1221,7 +1402,8 @@ class AppSession(
         setting(AppSettings.continueWatchingAction),
         setting(AppSettings.episodeAction),
         copiesOf = { mutableDiscover.value.continueWatchingCopiesOf(it) },
-        play = { item -> ServerId.tryParse(item.serverId)?.let { play(PlayRequest.Item(it, item.id, item = item)) } },
+        // At the position the app knows: a list holds its items as the server gave them.
+        play = { item -> ServerId.tryParse(item.serverId)?.let { play(PlayRequest.Item(it, item.id, item = servers.watchState.apply(item))) } },
         playTrack = { musicScreens.open(it) },
         openLibrary = { key ->
             libraries()?.selectLibrary(key)
@@ -1255,13 +1437,7 @@ class AppSession(
             providers = listOf(MusicMenuEntries { musicScreens }) + downloads?.let { downloads ->
                 listOf(MenuSlot.DOWNLOADS, MenuSlot.LIST_DOWNLOADS).map { DownloadMenuEntries(downloads.controller, downloads.detail, servers.manager::client, it) }
             }.orEmpty() + trackerMenuEntries() + MetadataMenuEntries { metadata } + backdropMenuEntries(),
-            playAudioPlaylist = { playlist, shuffle, startIndex ->
-                val client = ServerId.tryParse(playlist.serverId)?.let(servers.manager::client)
-                    ?: error("No client for ${playlist.serverId}")
-                val tracks = client.fetchAllPlaylistItems(playlist.id)
-                if (tracks.isNotEmpty()) musicScreens.playTracks(tracks, MusicPlayContext(playlist.title, MusicPlayContextKind.PLAYLIST), startIndex, shuffle)
-                tracks.isNotEmpty()
-            },
+            playAudioPlaylist = { playlist, shuffle, startIndex -> playAudioPlaylist(playlist, shuffle, startIndex) },
             playExternal = if (externalPlayers == null) null else { item -> (playExternally(externalPlayers, item) as? ExternalLaunchOutcome.NotLaunched)?.message },
             savedVersion = { item -> versionPreferences.saved(item)?.resolveIndex(item.mediaVersions.orEmpty()) },
             currentQuality = { playbacks.defaultQuality() },
@@ -1281,6 +1457,8 @@ class AppSession(
         mediaSourceId: String? = null,
         strictVersion: Boolean = false,
     ): ExternalLaunchOutcome {
+        // The launch is the profile's the user asked as: the download's file and the stream resolve before it starts.
+        val profileId = profiles.active.value?.id
         val serverId = ServerId.tryParse(item.serverId)
         val client = serverId?.let(servers.manager::client)
         if (serverId != null && downloads != null && downloads.controller.getCompletedDownload(buildGlobalKey(serverId, item.id)) != null) {
@@ -1292,12 +1470,12 @@ class AppSession(
             if (download != null) {
                 val video = download.video
                 return players.launch(
-                    item, client, video.mediaIndex, video.mediaSourceId, fileUrl(video.path), download.subtitles.map { it.track }, download.partTimeline,
+                    item, client, video.mediaIndex, video.mediaSourceId, fileUrl(video.path), download.subtitles.map { it.track }, download.partTimeline, profileId,
                 )
             }
         }
         if (client == null) return ExternalLaunchOutcome.NotLaunched(T.messages.errorLoading(error = T.errors.reasonUnreachable))
-        return players.launch(item, client, mediaIndex, mediaSourceId)
+        return players.launch(item, client, mediaIndex, mediaSourceId, profileId = profileId)
     }
 
     private val mutableRatingSheet = MutableStateFlow<OpenRatingSheet?>(null)
@@ -1357,7 +1535,7 @@ class AppSession(
     private fun trackerMenuEntries(): List<MenuEntryProvider> {
         val online = { id: ServerId -> servers.manager.isClientOnline(id, null) }
         return listOf(
-            RateMenuEntries(servers.manager::client, online, { ratingTrackerConnected.value }, ::itemUpdated) { item, backend ->
+            RateMenuEntries(servers.manager::client, online, { ratingTrackerConnected.value }, ::itemUpdated, { profiles.active.value?.id }) { item, backend ->
                 val profileId = profiles.active.value?.id ?: return@RateMenuEntries
                 val store = RatingSheetStore.open(
                     graph.trackers.userRatings, profileId, item, backend, graph.scope,
@@ -1400,7 +1578,7 @@ class AppSession(
                 serverId = route.serverId,
                 playlistId = route.playlistId,
                 cardOptions = { cardOptions.value },
-                fresh = servers.watchState::freshWatchState,
+                watchState = servers.watchState,
                 play = menu::play,
                 delete = menu::delete,
                 openMenu = { menu.open(it) },
@@ -1413,6 +1591,7 @@ class AppSession(
                 pins = pinnedPlaylists,
                 homePlaylists = { discover.value.playlists?.state?.value?.get(route.serverId).orEmpty() },
                 cardChanges = cardChanges,
+                playlistsChanged = servers.libraryRefresh.playlistsChanged,
             )
         }, PlaylistDetailStore::close)
     }
@@ -1439,7 +1618,7 @@ class AppSession(
         }
         // The TV's home screen shows Home's Continue Watching.
         HomeScreenSync(
-            SystemShelf(platform.homeScreen) { graph.clock.now().toEpochMilliseconds() },
+            SystemShelf(platform.homeScreen),
             profiles.active,
             profiles.profiles,
             continueWatching,
@@ -1452,6 +1631,8 @@ class AppSession(
         scope.launch {
             graph.foreground.drop(1).filter { it }.collect { mutableDiscover.value.onAppResumed(platform.formFactor != FormFactor.DESKTOP) }
         }
+        // The servers took what was watched offline: Home read them as they came back, before that.
+        scope.launch { servers.offlineWatchSync.replayed.collect { mutableDiscover.value.onWatchStateReplayed() } }
         // The player closed while the app is away (a TV leaving a video past its credits): Continue Watching refreshes
         // (once the playback's last reports are in), so the TV's home screen moves on before the app is back.
         scope.launch {
@@ -1490,23 +1671,19 @@ class AppSession(
         if (route !is Route.HubDetail) return null
         val discover = mutableDiscover.value
         val data = discover.state.value
-        val toCard = { continueWatching: Boolean ->
-            { item: MediaItem ->
-                val options = cardOptions.value
-                item.toCardUi(ServerId.tryParse(item.serverId)?.let(servers.store::client), if (continueWatching) options.continueWatching() else options)
-            }
-        }
+        val clientOf = { item: MediaItem -> ServerId.tryParse(item.serverId)?.let(servers.store::client) }
         val create: () -> HubDetailStore = if (route.hubId == HomeStore.CONTINUE_WATCHING_ID) {
             {
                 HubDetailStore(
                     HomeStore.continueWatchingHub(data.onDeck, data.hasMoreContinueWatching),
                     client = { null },
                     loadItems = { discover.loadAllContinueWatching().also(titledBackdrops::want) },
-                    toCard = toCard(true),
+                    cardOptions = { cardOptions.value.continueWatching() },
                     parentScope = scope,
                     watchStates = servers.watchStates.events,
+                    watchState = servers.watchState,
                     edited = metadata.edited,
-                    clientOf = { item -> ServerId.tryParse(item.serverId)?.let(servers.store::client) },
+                    clientOf = clientOf,
                     removals = servers.removals.events,
                     deletions = servers.deletions.events,
                     cardChanges = cardChanges,
@@ -1521,10 +1698,12 @@ class AppSession(
                     hub,
                     { hub.serverId?.let { ServerId.tryParse(it) }?.let(servers.store::client) },
                     null,
-                    toCard(hub.isContinueWatchingHub),
+                    { if (hub.isContinueWatchingHub) cardOptions.value.continueWatching() else cardOptions.value },
                     scope,
                     watchStates = servers.watchStates.events,
+                    watchState = servers.watchState,
                     edited = metadata.edited,
+                    clientOf = clientOf,
                     removals = servers.removals.events,
                     deletions = servers.deletions.events,
                     cardChanges = cardChanges,
@@ -1575,6 +1754,7 @@ class AppSession(
         { appearance.value.tv },
         activeProfileId = { servers.profiles.active.value?.id },
         awaitEntry = ::awaitEntry,
+        awaitScreens = ::awaitRestart,
     )
 
     /** The profile menu's Reconnect. */
@@ -1634,7 +1814,7 @@ class AppSession(
 
     /** The first sign-in's store, kept while [route] is on a stack; null for another route. */
     fun signIn(route: Route): SignInStore? = (route as? Route.SignIn)?.let {
-        navigator.retain(it, { SignInStore(profiles, onboarding, onboarding.recoveryRequired, scope) }, SignInStore::close)
+        navigator.retain(it, { SignInStore(profiles, onboarding, onboarding.recoveryRequired, scope, onboarding.leaveSignIn) }, SignInStore::close)
     }
 
     fun profilePicker(route: Route): ProfilePickerStore? = (route as? Route.ProfilePicker)?.let {
@@ -1726,28 +1906,135 @@ class AppSession(
         }
     }
 
-    /** Acts on [link] in the active profile, its profile already applied. */
-    private suspend fun launchLink(link: DeepLink, resolver: PlayLinkResolver) {
+    /** Acts on [link] in the active profile, its profile already applied, waiting up to [serverWait] for a server. */
+    private suspend fun launchLink(link: DeepLink, resolver: PlayLinkResolver, serverWait: Duration) {
         when (link) {
-            is DeepLink.Open, is DeepLink.ExternalPlayerReturn -> Unit
-            is DeepLink.Play -> when (val resolution = resolver.resolve(link)) {
+            is DeepLink.ExternalPlayerReturn -> Unit
+            is DeepLink.Open -> when (val resolution = link.target?.let { resolver.find(it) }) {
                 is PlayLinkResolution.Failure -> links.report(resolution.reason)
-                // Replaces whatever plays.
-                is PlayLinkResolution.Item -> resolution.item.let { item ->
-                    play(PlayRequest.Item(ServerId(item.serverId!!), item.id, item, offline = resolution.offline, showPlay = resolution.showPlay))
+                is PlayLinkResolution.Item -> showTitle(resolution.item, resolution.offline)
+                // Only the app was asked for; the rest only plays.
+                null, is PlayLinkResolution.Shuffle, is PlayLinkResolution.Playlist -> Unit
+            }
+            is DeepLink.Play -> {
+                val musicIntent = music.playIntent
+                when (val resolution = resolver.resolve(link)) {
+                    is PlayLinkResolution.Failure -> links.report(resolution.reason)
+                    // Replaces whatever plays.
+                    is PlayLinkResolution.Item -> resolution.item.let { item ->
+                        play(PlayRequest.Item(ServerId(item.serverId!!), item.id, item, offline = resolution.offline, showPlay = resolution.showPlay))
+                    }
+                    // The queue reports its own failures, as a shuffle from the show's page does.
+                    is PlayLinkResolution.Shuffle ->
+                        coroutineScope { playQueues.launchShuffledShow(resolution.item, this, ::awaitPicked).await() }.message?.let(links::report)
+                    is PlayLinkResolution.Playlist -> playPlaylist(resolution.playlist, resolution.shuffle, musicIntent)
                 }
-                // The queue reports its own failures, as a shuffle from the show's page does.
-                is PlayLinkResolution.Shuffle ->
-                    coroutineScope { playQueues.launchShuffledShow(resolution.item, this).await() }.message?.let(links::report)
-                is PlayLinkResolution.Playlist ->
-                    coroutineScope { playQueues.launchPlaylist(resolution.playlist, resolution.shuffle, scope = this).await() }.message?.let(links::report)
             }
             // Replaces whatever plays, as tuning from the guide does.
             is DeepLink.Live -> when (val result = link.channelLink.resolve(servers.store, isOffline = offline)) {
                 is LiveTvLaunchResult.Ready -> playLive(result.launch)
                 is LiveTvLaunchResult.Failed -> links.report(result.message)
             }
+            is DeepLink.Search -> searchFor(link.query, serverWait)
         }
+    }
+
+    /**
+     * Returns once a link may change what shows or plays: not while the app is away, nor under the profile picker its
+     * return shows (up before [away] ends: both are read as they are now, not as combine pairs them).
+     */
+    private suspend fun awaitPicked() {
+        combine(away, playbacks.heldForProfile) { _, _ -> !away.value && !playbacks.heldForProfile.value }.first { it }
+    }
+
+    /**
+     * A link's [playlist], as its own Play and Shuffle start it: music in the music player, which ends the video, unless
+     * music was played or stopped since [musicIntent].
+     */
+    private suspend fun playPlaylist(playlist: MediaPlaylist, shuffle: Boolean, musicIntent: Int) {
+        if (playlist.playlistType != "audio") {
+            return coroutineScope { playQueues.launchPlaylist(playlist, shuffle, scope = this, ready = ::awaitPicked).await() }.message?.let(links::report) ?: Unit
+        }
+        if (!music.isPlayIntentCurrent(musicIntent)) return
+        try {
+            val played = playAudioPlaylist(playlist, shuffle, ready = ::awaitPicked) {
+                closePrompts()
+                playbacks.stop()
+                navigator.remove(Route.Player)
+            }
+            if (!played) links.report(T.messages.failedToCreatePlayQueueNoItems)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, e) { "Playing playlist ${playlist.globalKey} failed" }
+            links.report(T.messages.failedPlayback(error = localizedErrorReason(e)))
+        }
+    }
+
+    /**
+     * Plays the audio [playlist] in the music player once its tracks are read and [ready] returns, [starting] right
+     * before; false when it has none. Music played or stopped meanwhile stays as it is.
+     */
+    private suspend fun playAudioPlaylist(
+        playlist: MediaPlaylist,
+        shuffle: Boolean,
+        startIndex: Int? = null,
+        ready: suspend () -> Unit = {},
+        starting: suspend () -> Unit = {},
+    ): Boolean {
+        val client = ServerId.tryParse(playlist.serverId)?.let(servers.manager::client) ?: error("No client for ${playlist.serverId}")
+        val intent = music.beginPlayIntent()
+        val tracks = try {
+            client.fetchAllPlaylistItems(playlist.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!music.isPlayIntentCurrent(intent)) return true
+            throw e
+        }
+        ready()
+        if (!music.isPlayIntentCurrent(intent)) return true
+        if (tracks.isEmpty()) return false
+        starting()
+        musicScreens.playTracks(tracks, MusicPlayContext(playlist.title, MusicPlayContextKind.PLAYLIST), startIndex, shuffle)
+        return true
+    }
+
+    /**
+     * Shows Search at its root with [query] typed and searched, or empty with its field focused without one (a
+     * `plezy://search` link), closing what is asked over the app and ending the video that plays or opens. With no
+     * server to ask it waits up to [serverWait] for one; none coming, it says so, and what shows or plays stays. One
+     * that refuses the sign-in is enough: Search says that.
+     */
+    private suspend fun searchFor(query: String?, serverWait: Duration) {
+        val ready = combine(availability, servers.store.state) { now, state ->
+            // The availability itself: an open player holds the chrome's.
+            !now.offline && (now.decided || TopLevelDestination.SEARCH in shell.state.value.destinations) &&
+                (state.hasConnectedServers || state.authErrorServers.isNotEmpty())
+        }
+        if (!ready.first()) withTimeoutOrNull(serverWait) { ready.first { it } }
+        awaitPicked()
+        if (!ready.first()) return links.report(PlayLinkFailure.SERVER_UNAVAILABLE)
+        closePrompts()
+        playbacks.stop()
+        navigator.remove(Route.Player)
+        shell.openAtRoot(TopLevelDestination.SEARCH)
+        search(Route.Search)?.search(query)
+    }
+
+    /**
+     * Opens the page of the movie, show, season or episode [item] (a `plezy://open` link), a season and an episode in
+     * their show's ([detailRouteOf]), from its downloads with [offline]; closes what is asked over the app and ends the
+     * video that plays or opens. Nothing else has a page a link can name: that link isn't valid.
+     */
+    private suspend fun showTitle(item: MediaItem, offline: Boolean) {
+        if (!item.isVideoContent) return links.report(T.deepLinks.invalid)
+        val page = detailRouteOf(item) as Route.MediaDetail
+        awaitPicked()
+        closePrompts()
+        playbacks.stop()
+        navigator.remove(Route.Player)
+        shell.open(if (offline) page.copy(offline = true) else page)
     }
 
     /**
@@ -1759,6 +2046,7 @@ class AppSession(
         playback = music,
         navigator = navigator,
         clients = servers.manager::client,
+        serverChanges = servers.manager.changes,
         serverOnline = servers.manager::isServerOnline,
         tv = platform.formFactor == FormFactor.TV,
         offline = availability.map { it.offline }.stateIn(scope, SharingStarted.Eagerly, availability.value.offline),
@@ -1793,14 +2081,21 @@ class AppSession(
      * Casting: allowed here as the setting says, its default following the layout (a phone in Force TV mode is a TV).
      * Where the system takes back a suspended app's sockets ([AppPlatform.reclaimsSocketsInBackground]) the receiver
      * listens only in the foreground, on a new socket for each return; elsewhere it does so anew as the network goes and
-     * comes back, since an announcement holds the addresses it was made on. Its linked senders stay.
+     * comes back, since an announcement holds the addresses it was made on. An Android TV that left Plezy shows no video
+     * that is cast to it, so it offers itself only while Plezy shows or plays music. Its linked senders stay.
      */
     private val cast = AppCast(
         graph, platform, servers, playbacks, music, navigator,
         allowed = combine(graph.data.deviceSettings.observe(AppSettings.allowCasting), appearance) { stored, shown ->
             AppSettings.castingAllowed(stored, shown.formFactor)
         },
-        listening = if (platform.reclaimsSocketsInBackground) graph.foregroundVisit else graph.network.map { it.online },
+        listening = when {
+            platform.reclaimsSocketsInBackground -> graph.foregroundVisit
+            platform.formFactor == FormFactor.TV -> combine(graph.network, graph.foreground, music.state) { network, shown, playing ->
+                network.online.takeIf { shown || playing.currentTrack != null }
+            }
+            else -> graph.network.map { it.online }
+        },
         setMusicServer = { server ->
             castMusicServer = server
             music.persistsSession = server == null
@@ -1855,9 +2150,17 @@ class AppSession(
     /** The settings pages' stores. */
     val settings: SettingsStores = SettingsStores(graph, platform, SessionSettings(), scope, externalPlayers)
 
-    /** Opens the web link [url] outside the app ([AppPlatform.openUrl]); any other link is dropped. */
+    /**
+     * Opens the web link [url] outside the app ([AppPlatform.openUrl]), or says that nothing on the device could
+     * ([notice]); any other link is dropped.
+     */
     fun openUrl(url: String) {
-        if (WebUrl.isWeb(url)) platform.openUrl(url)
+        if (WebUrl.isWeb(url)) scope.launch { if (!platform.openUrl(url)) notify(T.explore.detail.linkUnavailable, isError = true) }
+    }
+
+    /** [openUrl] for a link the screen shows as a code as well: nothing is said where no app opens it. */
+    fun tryOpenUrl(url: String) {
+        if (WebUrl.isWeb(url)) scope.launch { platform.openUrl(url) }
     }
 
     private val mutableNotice = MutableStateFlow<MenuMessage?>(null)
@@ -1927,6 +2230,15 @@ class AppSession(
      * Ends the playback (the trackers' too), releases the screens' stores, the music session, the profile's accounts,
      * the downloads and the servers. Later calls do nothing.
      */
+    /**
+     * [close] for an app given up before anything ran in it (a failed start, Back from its sign-in): the trackers' hub is
+     * the process's, and the next app's.
+     */
+    internal fun abandon() {
+        trackersStopped = true
+        close()
+    }
+
     fun close() {
         watch.close()
         playbacks.close()
@@ -1951,16 +2263,15 @@ class AppSession(
         seerr.close()
     }
 
-    /** The active profile's Plex identity and token ([resolveActivePlexToken]); null when it holds none it may use. */
-    private suspend fun activePlexToken(): ActivePlexToken? {
-        val active = profiles.active.value
-        val bindings = active?.let { servers.bindings.listForProfile(it.id) }.orEmpty()
-        val identity = resolveActivePlexIdentity(active, bindings, servers.connections.list()) ?: return null
-        return resolveActivePlexToken(identity, active, bindings)?.takeIf { it.token.isNotEmpty() }
+    /** [profile]'s Plex identity and token ([resolveActivePlexToken]); null when it holds none it may use. */
+    private suspend fun plexToken(profile: Profile?): ActivePlexToken? {
+        val bindings = profile?.let { servers.bindings.listForProfile(it.id) }.orEmpty()
+        val identity = resolveActivePlexIdentity(profile, bindings, servers.connections.list()) ?: return null
+        return resolveActivePlexToken(identity, profile, bindings)?.takeIf { it.token.isNotEmpty() }
     }
 
     private suspend fun plexDiscoverSession(): PlexDiscoverSession? {
-        val token = activePlexToken() ?: return null
+        val token = plexToken(profiles.active.value) ?: return null
         return PlexDiscoverSession(token.token, servers.identity.getOrCreateClientIdentifier()).takeIf { it.isUsable }
     }
 
@@ -1996,6 +2307,8 @@ class AppSession(
         placeIn = navigator::placeIn,
         requests = graph.requestDispatcher,
         cardChanges = cardChanges,
+        serverUsable = { servers.manager.isServerOnline(it) && servers.manager.isServerVisible(it) },
+        serverChanges = servers.manager.changes,
     )
 
     private val seasonPostersOnTabs = graph.data.deviceSettings.observe(AppSettings.showSeasonPostersOnTabs)
@@ -2038,7 +2351,7 @@ class AppSession(
                 playQueues::launchCollection,
                 servers.libraryRefresh.collectionsChanged,
                 scope,
-                offline = downloads?.let { DownloadsOfflineCollection(it.controller, servers.watchActions) { servers.offlineMode.isOffline.value } },
+                offline = downloads?.let { DownloadsOfflineCollection(it.controller, servers.watchActions, sameProfile()) },
                 removals = servers.removals.events,
                 watchState = servers.watchState,
                 edited = metadata.edited,
@@ -2066,6 +2379,7 @@ class AppSession(
             open = { mediaActions.open(it, playDirectly = false) },
             menu = { mediaActions.menu.open(it) },
             watchStates = servers.watchStates.events,
+            watchState = servers.watchState,
             edited = metadata.edited,
             removals = servers.removals.events,
             deletions = servers.deletions.events,
@@ -2129,27 +2443,39 @@ class AppSession(
         scope.launch {
             // Visibility, not activation: a Mac window left in sight while another app is in front was never away.
             graph.visible.drop(1).collect { foreground ->
-                if (!foreground) return@collect resumeGate.backgrounded(videoInSight = playbacks.videoStaysInSight)
-                val resume = resumeGate.resumed() ?: return@collect
-                if (!primed) return@collect
-                scope.launch { seerr.refreshUser() }
-                if (resume.staleRefresh && !offline && playbacks.active.value == null && servers.store.state.value.hasConnectedServers) {
-                    Log.i(TAG) { "back after a long background: reloading the content" }
-                    scope.launch { servers.libraries.loadLibraries() }
-                    refreshContentTabs()
+                if (!foreground) {
+                    away.value = true
+                    return@collect resumeGate.backgrounded(videoInSight = playbacks.videoStaysInSight)
                 }
-                val prompt = shouldPromptProfileOnResume(
-                    resumedFromBackground = resume.prompt,
-                    offline = offline,
-                    pickerShown = navigator.backStack.value.any { it is Route.ProfilePicker },
-                    desktop = platform.formFactor == FormFactor.DESKTOP,
-                    castReceiving = castReceiver.state.value.castingFrom != null,
-                )
-                // The picker shows over an open player, which stays paused until a profile is chosen.
-                if (prompt && !links.selectsProfile && profiles.requiresSelectionOnOpen()) {
-                    scope.launch { playbacks.holdForProfilePick { onboarding.pickProfile() } }
+                try {
+                    onReturn()
+                } finally {
+                    away.value = false
                 }
             }
+        }
+    }
+
+    private suspend fun onReturn() {
+        val resume = resumeGate.resumed() ?: return
+        if (!primed) return
+        scope.launch { seerr.refreshUser() }
+        if (resume.staleRefresh && !offline && playbacks.active.value == null && servers.store.state.value.hasConnectedServers) {
+            Log.i(TAG) { "back after a long background: reloading the content" }
+            scope.launch { servers.libraries.loadLibraries() }
+            refreshContentTabs()
+        }
+        val prompt = shouldPromptProfileOnResume(
+            resumedFromBackground = resume.prompt,
+            offline = offline,
+            pickerShown = navigator.gated || navigator.pickerCovers,
+            desktop = platform.formFactor == FormFactor.DESKTOP,
+            castReceiving = castReceiver.state.value.castingFrom != null,
+        )
+        // The picker covers the app; an open player stays paused under it until a profile is chosen.
+        if (prompt && profiles.requiresSelectionOnOpen()) {
+            // At once, before a link that brought the app back is let in.
+            scope.launch(start = CoroutineStart.UNDISPATCHED) { playbacks.holdForProfilePick { onboarding.pickProfileOnReturn() } }
         }
     }
 
@@ -2178,15 +2504,26 @@ internal fun applyInterfaceLanguage(stored: String?) {
 
 /** A device without downloads (Apple TV): offline watch state finds nothing downloaded. */
 internal object NothingDownloaded : OfflineWatchDownloads {
-    override suspend fun downloadedClientScopeId(globalKey: String): String? = null
+    override suspend fun downloadedClientScopeId(profileId: String?, globalKey: String): String? = null
 
     override suspend fun ownedDownloads(profileId: String): List<DownloadedWatchItem> = emptyList()
 
     override suspend fun downloadedEpisodesForShow(showGlobalKey: String): List<MediaItem> = emptyList()
 
+    override suspend fun isDownloaded(globalKey: String): Boolean = false
+
+    override suspend fun downloadedEpisodes(profileId: String?, serverId: ServerId, containerId: String): List<String> = emptyList()
+
     override suspend fun metadata(globalKey: String): MediaItem? = null
 
-    override suspend fun deleteWatchedDownload(globalKey: String) = Unit
+    override suspend fun deleteWatchedDownload(globalKey: String, profileId: String?) = Unit
 }
+
+/**
+ * The app's screens' profile session ([AppSession.profileSession]): [count] counts the active profile's changes, and
+ * [covered] says "Switching profile…" covers the app, with Retry while [failed]: the screens' restart failed. One state,
+ * so a UI keyed on [count] never shows a new session's screens or an old one's uncovered for a frame.
+ */
+data class ProfileSession(val count: Int, val covered: Boolean, val failed: Boolean)
 
 private const val TAG = "AppSession"

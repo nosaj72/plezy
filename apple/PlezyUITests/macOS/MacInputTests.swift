@@ -5,17 +5,16 @@ import XCTest
 ///
 /// - A game controller, which the test Macs lack, pressed through the controller bridge's own entry
 ///   (`plezy://dev-gamepad`, DEBUG builds): B goes back from a detail, and at Home's root arms the exit;
-///   the shoulder buttons step through Libraries' tabs, stopping at the ends, and not under an overlay. With the
-///   system's keyboard navigation on (System Settings → Keyboard, which AppKit reads from the system's settings alone:
-///   a launch argument doesn't reach it), the D-pad and the stick move the keyboard's focus, A opens the focused card,
-///   a held A and X open its menu, and a controller unplugged with A held opens neither the card nor its menu;
-///   skipped on a Mac where it is off.
+///   the shoulder buttons step through Libraries' tabs, stopping at the ends, and not under an overlay. The D-pad and
+///   the stick move the keyboard's focus, A opens the focused card, a held A and X open its menu, and a controller
+///   unplugged with A held opens neither the card nor its menu, with the system's keyboard navigation on or off.
 /// - With keyboard navigation on, the arrow keys move focus between cards and rows: a library's grid, Home, a detail.
 /// - In the sidebar, clicked into, Down and Up (the keyboard's, and a controller's D-pad) pick the next and previous row.
 /// - Escape goes back on its release: from a detail to Home, from Libraries' root to Home; Escape that closed a menu
 ///   goes no further; at Home's root it only takes the window out of full screen and never arms the exit; after the
 ///   player closes, Escape goes back from the detail under it.
 /// - A diagonal scroll over a row of cards moves the page or the row, not both.
+/// - The link pointer over a card's title goes as the click opens the title's detail over it, the mouse at rest.
 final class MacInputTests: PlezyUITestCase {
 
     func testGamepadGoesBack() throws {
@@ -37,9 +36,6 @@ final class MacInputTests: PlezyUITestCase {
     }
 
     func testGamepadMovesFocusOpensAndGoesBack() throws {
-        // Bit 2 of the system's AppleKeyboardUIMode: keyboard navigation.
-        let mode = CFPreferencesGetAppIntegerValue("AppleKeyboardUIMode" as CFString, kCFPreferencesAnyApplication, nil)
-        try XCTSkipUnless(mode & 2 != 0, "the Mac's keyboard navigation is off: no key or controller moves focus")
         launchDev(arguments: ["--dev-server", Self.testServer])
         require("home.screen", timeout: 60, "Home")
         _ = firstCard()
@@ -91,8 +87,6 @@ final class MacInputTests: PlezyUITestCase {
     /// A controller unplugged with A held on Home's focused card neither opens the card nor its menu; A pressed there
     /// then opens it. The focused card is whichever the controller's first press brings focus to, seen in the shots.
     func testGamepadUnpluggedWithAHeldOpensNothing() throws {
-        let mode = CFPreferencesGetAppIntegerValue("AppleKeyboardUIMode" as CFString, kCFPreferencesAnyApplication, nil)
-        try XCTSkipUnless(mode & 2 != 0, "the Mac's keyboard navigation is off: no key or controller moves focus")
         launchDev(arguments: ["--dev-server", Self.testServer])
         require("home.screen", timeout: 60, "Home")
         _ = firstCard()
@@ -246,6 +240,31 @@ final class MacInputTests: PlezyUITestCase {
         guard header.exists else { return "no library" }
         return [header.label, header.title, (header.value as? String) ?? ""].joined(separator: " ")
     }
+
+    func testACardsLinkLeavesNoLinkPointerBehind() throws {
+        launchDev(arguments: ["--dev-server", Self.testServer])
+        require("home.screen", timeout: 60, "Home")
+        let card = rowCard()
+        let blank = app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.015))
+        // The title's line under the artwork, which is the card's button.
+        let link = card.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 1)).withOffset(CGVector(dx: 14, dy: 14))
+        blank.hover()
+        sleep(1)
+        let arrow = pointer
+        link.hover()
+        if !waitUntil(5, { self.pointer != arrow }) { return fail("the title under \(card.identifier) shows no link pointer") }
+        link.click()
+        require("detail.screen", timeout: 30, "the title's detail")
+        shot("detail from a title")
+        _ = waitUntil(5) { self.pointer == arrow }
+        XCTAssertEqual(pointer, arrow, "the pointer at rest over the detail")
+        blank.hover()
+        sleep(1)
+        XCTAssertEqual(pointer, arrow, "the pointer moved away")
+    }
+
+    /// The picture of the pointer the system shows.
+    private var pointer: Data? { NSCursor.currentSystem?.image.tiffRepresentation }
 
     func testDiagonalScrollMovesOneAxis() throws {
         launchDev(arguments: ["--dev-server", Self.testServer])

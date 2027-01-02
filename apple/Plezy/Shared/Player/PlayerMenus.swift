@@ -164,8 +164,8 @@ struct PlayerMenuContent {
         // An option's page; the options themselves, the delays, the version and quality, the file info, the subtitle
         // search, the chapters, the queue and the room panel list apart (`PlayerOptionsButton`, the delay popovers, the
         // TV panel, `PlayerSheets`).
-        case .options, .speed, .customSpeed, .videoFit, .zoom, .shaders, .sleepTimer, .audioChannels, .audioOutput, .subtitleDelay,
-             .audioDelay, .watchTogether, .tracks, .subtitleSearch, .versions, .fileInfo, .chapters, .queue, .contentStrip,
+        case .options, .speed, .customSpeed, .videoFit, .zoom, .shaders, .sleepTimer, .audioChannels, .centerBoost, .audioOutput,
+             .subtitleDelay, .audioDelay, .watchTogether, .tracks, .subtitleSearch, .versions, .fileInfo, .chapters, .queue, .contentStrip,
              .dolbyVisionConversion, .httpStatus:
             entries = state.openOption.map { Self.choices($0.choices, store: store) } ?? []
         }
@@ -214,7 +214,7 @@ extension PlayerMenu {
         case .audio: .audioDelay
         case .subtitles: .subtitleDelay
         case .speed, .customSpeed, .subtitleDelay, .audioDelay, .options, .videoFit, .zoom,
-             .shaders, .sleepTimer, .audioChannels, .audioOutput, .watchTogether, .tracks, .subtitleSearch, .versions,
+             .shaders, .sleepTimer, .audioChannels, .centerBoost, .audioOutput, .watchTogether, .tracks, .subtitleSearch, .versions,
              .fileInfo, .chapters, .queue, .contentStrip, .dolbyVisionConversion, .httpStatus:
             nil
         }
@@ -228,7 +228,7 @@ extension PlayerMenu {
              .contentStrip:
             false
         case .audio, .subtitles, .speed, .options, .videoFit, .zoom, .shaders,
-             .sleepTimer, .audioChannels, .audioOutput, .versions, .dolbyVisionConversion, .httpStatus:
+             .sleepTimer, .audioChannels, .centerBoost, .audioOutput, .versions, .dolbyVisionConversion, .httpStatus:
             true
         }
     }
@@ -247,6 +247,7 @@ extension PlayerOptionId {
         case .audioOutput: "hifispeaker"
         case .audioNormalization: "waveform"
         case .audioChannels: "speaker.wave.3"
+        case .centerBoost: "person.wave.2"
         case .speed: "gauge.with.dots.needle.67percent"
         case .versions: "slider.horizontal.3"
         case .hdr, .hdrToneMapping: "sun.max"
@@ -583,8 +584,8 @@ private struct NativeMenu {
     var target: (any PlayerCommand)?
     var afterClose: (() -> Void)?
     /// The entry's text counts down while the menu is open (the sleep timer's time left): it doesn't count as a change
-    /// (`signature`), which would build the menu again every second and close a submenu open under the pointer, and
-    /// shows the time as the menu opened.
+    /// (`signature`) of an open menu, which would be built again every second and close a submenu open under the
+    /// pointer, and shows the time as the menu opened.
     var live = false
 
     /// What the menu shows and what its entries act on, to tell when it changed: iOS builds its menu again only then.
@@ -597,6 +598,12 @@ private struct NativeMenu {
         ]
         guard let children else { return entry }
         return entry + ["["] + children.flatMap(\.signature) + ["]"]
+    }
+
+    /// The `live` entries' texts, which `signature` leaves out: a closed menu is built again as they change too, for the
+    /// time as it next opens.
+    var liveTexts: [String] {
+        (live ? ["\(title)|\(subtitle ?? "")"] : []) + (children ?? []).flatMap(\.liveTexts)
     }
 
     /// A track menu (`PlayerMenuContent`): its entries, the current one checked, then the subtitle menu's Second
@@ -668,8 +675,8 @@ private struct NativeMenu {
     }
 
     /// The options menu, with no title over it (the button's ellipsis says what it is, and the menu keeps the room): on a
-    /// touch screen Lock screen (`PlayerUiState.lockLabel`), which locks it once the menu has gone, and the rotation lock
-    /// (`PlayerUiState.rotationLocked`); then the options (`option`), the playback info's switch among them.
+    /// touch screen Lock screen (`PlayerUiState.lockLabel`), which locks it once the menu has gone, and on iPhone the rotation
+    /// lock (`PlayerUiState.rotationLocked`); then the options (`option`), the playback info's switch among them.
     static func options(_ state: PlayerUiState, store: PlayerStore, shaders: ShaderPrompts? = nil) -> NativeMenu {
         var first = [NativeMenu]()
         if let lockLabel = state.lockLabel {
@@ -680,7 +687,9 @@ private struct NativeMenu {
                 afterClose: { store.dispatch(command: PlayerCommandLockScreen.shared) }
             ))
         }
-        if let locked = state.rotationLocked?.boolValue {
+        #if os(iOS)
+        // An iPad's windows take any orientation, whatever the app asks for.
+        if let locked = state.rotationLocked?.boolValue, UIDevice.current.userInterfaceIdiom == .phone {
             first.append(NativeMenu(
                 title: InterfaceLocale.shared.menuTitle(text: locked ? T.shared.videoControls.unlockRotation : T.shared.videoControls.lockRotation),
                 systemImage: locked ? "lock.rotation" : "rotate.right",
@@ -688,6 +697,7 @@ private struct NativeMenu {
                 action: { store.dispatch(command: PlayerCommandToggleRotationLock.shared) }
             ))
         }
+        #endif
         let options = state.menuOptions.map { option(option: $0, state: state, store: store, shaders: shaders) }
         let groups = first.isEmpty ? [options] : [first, options]
         return NativeMenu(children: groups.map { NativeMenu(children: $0, inline: true) })
@@ -1154,7 +1164,7 @@ enum PlayerMenuTracking {
 /// A UIKit button with the menu as its primary action (iOS, `SystemMenuButton`). UIKit tells a button when its menu shows
 /// and goes, which a SwiftUI `Menu` doesn't: the store hears the menu open and close, and an entry that opens a popover or
 /// a sheet (the delay, the playback info) does so once the menu is gone. The menu (`content`) is built again only when
-/// what it shows changes (`NativeMenu.signature`).
+/// what it shows changes (`NativeMenu.signature`; while it is closed, `liveTexts` too).
 private struct NativeMenuButton: UIViewRepresentable {
     let menu: PlayerMenu
     let systemImage: String
@@ -1218,8 +1228,10 @@ private struct NativeMenuButton: UIViewRepresentable {
             if store.state.value.menu?.isNativeMenu == true { store.dispatch(command: PlayerCommandCloseMenu.shared) }
         }
         let signature = content.signature
-        guard signature != button.signature else { return }
+        let liveTexts = content.liveTexts
+        guard signature != button.signature || (!button.menuShown && liveTexts != button.liveTexts) else { return }
         button.signature = signature
+        button.liveTexts = liveTexts
         let built = UIMenu(title: content.title, children: Self.elements(content.children ?? [], button: button))
         button.menu = built
         if button.menuShown {
@@ -1257,6 +1269,7 @@ private struct NativeMenuButton: UIViewRepresentable {
     /// The menu's button, with what its configuration shows and what its menu was built from.
     final class MenuButton: SystemMenuButton {
         var signature: [AnyHashable] = []
+        var liveTexts: [String] = []
         /// The symbol the button's configuration shows.
         var systemImage: String?
         /// The point size of the symbol the configuration shows.

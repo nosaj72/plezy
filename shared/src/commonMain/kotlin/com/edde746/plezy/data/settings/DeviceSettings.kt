@@ -25,7 +25,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.nullable
+import kotlinx.serialization.builtins.serializer
 import dev.edde746.mpv.engine.DolbyVisionConversion as EngineDolbyVisionConversion
 
 /**
@@ -42,6 +44,9 @@ abstract class DeviceSetting<T>(val key: String, val default: T, internal val se
     /** The external player launch awaiting its result ([ExternalPlayerService]); null when none is. */
     data object PendingExternalPlayerLaunch :
         DeviceSetting<PendingExternalLaunch?>("externalPlayer.pendingLaunch", null, PendingExternalLaunch.serializer().nullable)
+
+    /** The secret store keys removed while the store refused to delete them ([com.edde746.plezy.secrets.SecretDeletes]). */
+    data object SecretsToDelete : DeviceSetting<List<String>>("secrets.toDelete", emptyList(), ListSerializer(String.serializer()))
 }
 
 /**
@@ -244,6 +249,15 @@ class DeviceSettingsRepository internal constructor(private val db: Db) {
      */
     suspend fun <T> update(setting: DeviceSetting<T>, change: (T) -> T) {
         db.write { updateSetting(setting, change) }
+    }
+
+    /** Stores [value] and resets the settings [resets] names for the value stored before, in one transaction. */
+    internal suspend fun <T> set(setting: DeviceSetting<T>, value: T, resets: (before: T) -> List<DeviceSetting<*>>) {
+        db.write {
+            val before = readSetting(setting)
+            writeSetting(setting, value)
+            resets(before).forEach { q.deviceSettingQueries.delete(it.key) }
+        }
     }
 
     suspend fun reset(setting: DeviceSetting<*>) {

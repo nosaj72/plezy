@@ -225,6 +225,39 @@ class EpisodeQueueTest {
         assertEquals("ep1", result.previous?.id)
     }
 
+    @Test
+    fun `a new player finds an episode added to the series since the last one`() = runTest {
+        val ep1 = jfEpisode("ep1", seriesId = "series-A")
+        val ep2 = jfEpisode("ep2", seriesId = "series-A")
+        val client = SeriesBackend(seriesEpisodes = listOf(ep1))
+        val queue = queue(client)
+        queue.onPlayerOpened(ep1)
+        queue.loadAdjacent(ep1)
+
+        client.seriesEpisodes = listOf(ep1, ep2)
+        queue.onPlayerOpened(ep2)
+        val result = queue.loadAdjacent(ep2)
+
+        assertEquals(QueueNavigationStatus.BOUNDARY, result.nextStatus)
+        assertEquals("ep1", result.previous?.id)
+    }
+
+    @Test
+    fun `series of the same id on two servers keep their own episodes`() = runTest {
+        val here = jfEpisode("7", seriesId = "1", serverId = "srv-a")
+        val there = jfEpisode("8", seriesId = "1", serverId = "srv-b")
+        val queue = queue(
+            SeriesBackend("srv-a", seriesEpisodes = listOf(here, jfEpisode("9", seriesId = "1", serverId = "srv-a"))),
+            SeriesBackend("srv-b", seriesEpisodes = listOf(there, jfEpisode("10", seriesId = "1", serverId = "srv-b"))),
+        )
+
+        queue.loadAdjacent(here)
+        playback.clearShuffle()
+        val result = queue.loadAdjacent(there)
+
+        assertEquals("10", result.next?.id)
+    }
+
     // A shuffled same-series queue, as a show shuffle publishes it.
 
     private val ep1 = jfEpisode("ep1", seriesId = "series-A")
@@ -521,6 +554,28 @@ class EpisodeQueueTest {
     }
 
     @Test
+    fun serverOrderOnPlexFindsTheEpisodeBeforeTheOnePlayedOnlyWhenAsked() = runTest {
+        // Specials after the seasons, as the lists and downloads have them.
+        for ((opened, before) in listOf("s1e10" to "s1e9", "s1e13" to "s1e12", "s0e1" to "s1e14")) {
+            playback.clearShuffle()
+            val queue = queue(recordedShowServer(SpecialsOrdering.RESPECT_SERVER))
+            val item = plexShowEpisode(opened)
+            queue.play(item)
+            assertTrue(queue.mayHaveEarlier(item), opened)
+            assertEquals(before, queue.earlierEpisode(item)?.id, opened)
+        }
+    }
+
+    @Test
+    fun airDateOnPlexHasNothingBeforeItsQueuesFirst() = runTest {
+        val queue = queue(recordedShowServer(SpecialsOrdering.AIR_DATE))
+        val first = plexShowEpisode(recordedAllLeavesQueue.first())
+
+        assertNull(queue.play(first).previous)
+        assertFalse(queue.mayHaveEarlier(first))
+    }
+
+    @Test
     fun airDateOnPlexPlaysTheShowsAllLeavesQueue() = runTest {
         val queue = queue(recordedShowServer(SpecialsOrdering.AIR_DATE))
 
@@ -695,6 +750,18 @@ class EpisodeQueueTest {
         queue.primeNext(jfMovie("other"))
 
         assertEquals(listOf("fetchItem:next", "fetchItem:other"), client.calls)
+    }
+
+    @Test
+    fun theEarlierEpisodeLooksAtTheFilePlayingOnly() = runTest {
+        // Episode 2 has a file of its own and one it shares with episode 1.
+        fun version(part: String, file: String) = MediaVersion("v-$part", parts = listOf(MediaPart(part, file = file)))
+        val e1 = jfEpisode("e1", "show").copy(mediaVersions = listOf(version("p1", "/e1-e2.mkv")))
+        val e2 = jfEpisode("e2", "show").copy(mediaVersions = listOf(version("p1", "/e1-e2.mkv"), version("p2", "/e2.mkv")))
+        val queue = queue(SeriesBackend(seriesEpisodes = listOf(e1, e2)))
+
+        assertSame(e1, queue.earlierEpisode(e2, playedPartId = "p2"))
+        assertNull(queue.earlierEpisode(e2, playedPartId = "p1"))
     }
 
     // Downloads (the offline path).

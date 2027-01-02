@@ -20,6 +20,7 @@ import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.navigation.Route
 import com.edde746.plezy.presentation.player.PlayerStates
 import com.edde746.plezy.servers.DeletionNotifier
+import com.edde746.plezy.servers.FakeOfflineWatchDownloads
 import com.edde746.plezy.servers.FakeWatchClients
 import com.edde746.plezy.servers.ToggleOfflineMode
 import com.edde746.plezy.servers.WatchActions
@@ -67,6 +68,7 @@ import com.edde746.plezy.plex.jsonResponse
 import com.edde746.plezy.plex.testPlexClient
 import com.edde746.plezy.servers.DeletionEvent
 import com.edde746.plezy.servers.DeletionOrigin
+import com.edde746.plezy.servers.ObservedRow
 import com.edde746.plezy.servers.RemovalNotifier
 import com.edde746.plezy.servers.RemovedFrom
 import com.edde746.plezy.servers.watchActions
@@ -79,7 +81,7 @@ class MediaDetailStoreTest {
         var detail: suspend (String, ((MediaItem) -> Unit)?) -> ItemWithOnDeck = { _, _ -> ItemWithOnDeck(null, null) }
         var extrasOf: suspend (String) -> List<MediaItem> = { emptyList() }
         var relatedOf: suspend (String) -> List<MediaHub> = { emptyList() }
-        override suspend fun fetchItemWithOnDeck(id: String, onItemReady: ((MediaItem) -> Unit)?) = detail(id, onItemReady)
+        override suspend fun fetchItemWithOnDeck(id: String, backgroundRefresh: Boolean, onItemReady: ((MediaItem) -> Unit)?) = detail(id, onItemReady)
         override suspend fun fetchExtras(id: String) = extrasOf(id)
         override suspend fun fetchRelatedHubs(id: String, count: Int) = relatedOf(id)
 
@@ -109,14 +111,27 @@ class MediaDetailStoreTest {
     /** The watch marks reach [backend]: false when its server isn't connected for them. */
     private var watchClientBound = true
 
+    /** The downloads the watch marks of an offline detail go to. */
+    private val downloaded = FakeOfflineWatchDownloads()
+
+    /** The app is online while an offline detail shows. */
+    private var appOnline = false
+
     /** The global key of the item playing now ([DetailDeps.playingKey]). */
     private val playing = MutableStateFlow<String?>(null)
 
     /** Waits for the last reports of the playbacks that ended ([DetailDeps.awaitPlaybackReports]). */
     private var awaitPlaybackReports: suspend () -> Unit = {}
 
+    /** The server has a client: false for a Plex server that hasn't answered since the app started. */
+    private var connected = true
+
     /** The client every server resolves to in place of [backend]. */
     private var otherClient: com.edde746.plezy.backend.MediaBackend? = null
+
+    /** The server answers and the profile sees it ([DetailDeps.serverUsable]); a change says so on [serverChanges]. */
+    private var serverUsable = true
+    private val serverChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
 
     private fun item(id: String, kind: MediaKind, block: MediaItem.() -> MediaItem = { this }) =
         MediaItem(id = id, backend = BackendKind.JELLYFIN, kind = kind, title = id, serverId = "jf").block()
@@ -136,11 +151,11 @@ class MediaDetailStoreTest {
         extra: (DetailDeps) -> DetailDeps = { it },
     ): MediaDetailStore {
         val clients = FakeWatchClients().apply { if (watchClientBound) register(backend) }
-        // An offline detail's session is offline too: its watch marks queue for the server.
-        val offlineMode = ToggleOfflineMode(offline)
+        // An offline detail's session is offline too, unless a test says otherwise: its watch marks queue for the server.
+        val offlineMode = ToggleOfflineMode(offline && !appOnline)
         val deps = DetailDeps(
-            client = { otherClient ?: if (it == serverId) backend else null },
-            watchActions = watchActions(notifier, clients, offlineMode).also { actions = it },
+            client = { otherClient ?: if (connected && it == serverId) backend else null },
+            watchActions = watchActions(notifier, clients, offlineMode, downloads = downloaded, profileId = "p1").also { actions = it },
             watchState = WatchStateStore(notifier, backgroundScope),
             watchEvents = notifier.events,
             deletions = deletions.events,
@@ -159,6 +174,8 @@ class MediaDetailStoreTest {
             pruneDistantSeasons = pruneDistantSeasons,
             playingKey = playing,
             awaitPlaybackReports = { awaitPlaybackReports() },
+            serverUsable = { serverUsable },
+            serverChanges = serverChanges,
         )
         val route = Route.MediaDetail(serverId, id, initialSeasonId = seasonId, initialEpisodeId = episodeId, offline = offline)
         return MediaDetailStore(seed?.let(route::seeded) ?: route, extra(deps), backgroundScope)
@@ -540,7 +557,7 @@ class MediaDetailStoreTest {
     }
 
     @Test
-    fun `a seeded plex page and its watchlist button read the item once with its guids and its files unchecked`() = runTest {
+    fun `a seeded plex page and its watchlist button read the item once with its guids its files unchecked and its refresh after the answer`() = runTest {
         val held = CompletableDeferred<Unit>()
         val reads = mutableListOf<HttpRequestData>()
         val plex = testPlexClient({ request ->
@@ -561,6 +578,7 @@ class MediaDetailStoreTest {
         assertEquals(1, reads.size)
         assertEquals("1", reads.single().url.parameters["includeGuids"])
         assertNull(reads.single().url.parameters["checkFiles"])
+        assertEquals("1", reads.single().url.parameters["asyncRefreshLocalMediaAgent"])
         assertEquals(false, button.state.value?.onWatchlist)
     }
 
@@ -708,10 +726,36 @@ class MediaDetailStoreTest {
         val store = store("show", tv = true)
         runCurrent()
         store.selectSeason(3)
-        runCurrent()
+        advanceTimeBy(151)
         store.selectSeason(0)
-        runCurrent()
+        advanceTimeBy(151)
         assertEquals(2, fetches["s1"], "season 1 fell out of the window and loads again")
+    }
+
+    @Test
+    fun `on tv the seasons focus only passes load nothing`() = runTest {
+        val seasons = (1..8).map { n -> item("s$n", MediaKind.SEASON) { copy(index = n, parentId = "show") } }
+        val fetched = mutableListOf<String>()
+        backend.detail = { _, _ -> ItemWithOnDeck(show, null) }
+        backend.children = { seasons }
+        backend.childrenPage = { id, _, _ ->
+            fetched += id
+            val rows = episodes(seasons.first { it.id == id }, 2)
+            LibraryPage(rows, rows.size, 0)
+        }
+        val store = store("show", tv = true)
+        runCurrent()
+        fetched.clear()
+        for (index in 1..6) {
+            store.selectSeason(index)
+            advanceTimeBy(100)
+        }
+        assertEquals(6, store.state.value.selectedSeason)
+        assertEquals(emptyList(), fetched)
+        assertTrue(store.state.value.ready, "the page stays while the season's episodes load")
+        advanceTimeBy(100)
+        assertEquals(setOf("s6", "s7", "s8"), fetched.toSet(), "the season it rests on and its neighbours")
+        assertEquals(listOf("s7e1", "s7e2"), store.state.value.episodes!!.rows.map { it.id })
     }
 
     @Test
@@ -941,6 +985,26 @@ class MediaDetailStoreTest {
         related.complete(listOf(MediaHub("similar", "More Like This", "mixed", listOf(item("other", MediaKind.MOVIE)))))
         runCurrent()
         assertTrue(store.state.value.ready)
+        assertEquals(listOf("similar"), store.state.value.related.map { it.id })
+    }
+
+    @Test
+    fun `a show is ready with its episodes and extras while its related titles still load`() = runTest {
+        scriptShow()
+        val extras = CompletableDeferred<List<MediaItem>>()
+        backend.extrasOf = { extras.await() }
+        val related = CompletableDeferred<List<MediaHub>>()
+        backend.relatedOf = { related.await() }
+        val store = store("show", tv = true)
+        runCurrent()
+        assertFalse(store.state.value.ready)
+        extras.complete(emptyList())
+        runCurrent()
+        assertTrue(store.state.value.ready)
+        assertTrue(store.state.value.relatedPending)
+        related.complete(listOf(MediaHub("similar", "More Like This", "mixed", listOf(item("other", MediaKind.SHOW)))))
+        runCurrent()
+        assertFalse(store.state.value.relatedPending)
         assertEquals(listOf("similar"), store.state.value.related.map { it.id })
     }
 
@@ -1188,6 +1252,31 @@ class MediaDetailStoreTest {
     }
 
     @Test
+    fun `Play on a downloaded title plays before its server has ever answered`() = runTest {
+        connected = false
+        val movie = item("movie", MediaKind.MOVIE)
+        val downloaded = episodes(s1, 2)
+        offlineSource = object : OfflineDetailSource {
+            override suspend fun metadata(serverId: ServerId, itemId: String) = if (itemId == "movie") movie else show
+            override fun seasons(show: MediaItem) = listOf(s1)
+            override fun episodes(show: MediaItem) = downloaded
+            override suspend fun onDeck(show: MediaItem) = downloaded[1]
+            override fun artwork(serverId: ServerId, path: String?) = null
+            override suspend fun downloadedVersion(item: MediaItem) = null
+        }
+        val films = store("movie", offline = true)
+        val shows = store("show", offline = true)
+        runCurrent()
+        films.play()
+        films.playFromStart()
+        shows.play()
+        val requests = plays.map { it as PlayRequest.Item }
+        assertEquals(listOf("movie", "movie", "s1e2"), requests.map { it.itemId })
+        assertEquals(listOf(null, Duration.ZERO, null), requests.map { it.startPosition })
+        assertTrue(requests.all { it.offline })
+    }
+
+    @Test
     fun `an offline episode row has its menu and marks that one episode watched`() = runTest {
         val downloaded = episodes(s1, 2)
         offlineSource = object : OfflineDetailSource {
@@ -1204,6 +1293,48 @@ class MediaDetailStoreTest {
         runCurrent()
         assertEquals(listOf(false, true), store.state.value.episodes!!.rows.map { it.watched })
         assertTrue(backend.calls.none { it.startsWith("mark") })
+    }
+
+    @Test
+    fun `a downloaded show marks its downloaded episodes alone and its button and counts follow`() = runTest {
+        appOnline = true
+        for (watched in listOf(true, false)) {
+            fun known() = downloaded.metadataByKey.values.toList()
+            for (episode in episodes(s1, 2, watched = if (watched) 0 else 2)) {
+                downloaded.metadataByKey[episode.globalKey] = episode.copy(grandparentId = "show")
+            }
+            // As the downloads' controller does: the counts are the downloaded episodes', which follow the marks.
+            backgroundScope.launch {
+                notifier.events.collect { event ->
+                    downloaded.metadataByKey[event.globalKey]?.let { downloaded.metadataByKey[event.globalKey] = it.withWatchedFlag(event.isNowWatched == true) }
+                }
+            }
+            fun counted(item: MediaItem) = item.copy(leafCount = known().size, viewedLeafCount = known().count { it.isWatched })
+            offlineSource = object : OfflineDetailSource {
+                override suspend fun metadata(serverId: ServerId, itemId: String) = counted(show)
+                override fun seasons(show: MediaItem) = listOf(counted(s1), s2)
+                override fun episodes(show: MediaItem) = known()
+                override suspend fun onDeck(show: MediaItem) = known().firstOrNull { !it.isWatched }
+                override fun artwork(serverId: ServerId, path: String?) = null
+                override suspend fun downloadedVersion(item: MediaItem) = null
+            }
+            val sent = mutableListOf<String>()
+            backend.items = { id -> known().firstOrNull { it.id == id } }
+            backend.markWatchedHandler = { sent += "${it.id} watched" }
+            backend.markUnwatchedHandler = { sent += "${it.id} unwatched" }
+            val store = store("show", offline = true)
+            runCurrent()
+            assertEquals(!watched, store.state.value.actions.watched)
+
+            store.toggleWatched()
+            runCurrent()
+
+            assertEquals(listOf("s1e1", "s1e2").map { "$it ${if (watched) "watched" else "unwatched"}" }, sent)
+            assertEquals(watched, store.state.value.actions.watched)
+            assertEquals(watched, store.state.value.seasons.first().watched)
+            assertEquals(if (watched) T.messages.markedAsWatched else T.messages.markedAsUnwatched, store.state.value.message)
+            store.close()
+        }
     }
 
     /** An offline show with every image kind; [stored] are the paths whose files are on disk, at `/files<path>`. */
@@ -1250,26 +1381,149 @@ class MediaDetailStoreTest {
         val store = store("m")
         runCurrent()
         assertEquals(listOf("Ann", "Dee"), store.state.value.cast.map { it.name })
-        assertEquals("d", store.castRoute(1)?.personId)
+        assertEquals("d", store.personRoute(store.state.value.cast[1].credit!!)?.personId)
     }
 
     @Test
-    fun `shuffle offline says it needs the server`() = runTest {
+    fun `each director with an id opens their titles and one without stays plain`() = runTest {
+        val directors = listOf(MediaRole("7", "Ann", thumbPath = "/ann"), MediaRole(null, "Bo"), MediaRole("9", "Cy"))
+        backend.detail = { _, _ -> ItemWithOnDeck(item("m", MediaKind.MOVIE) { copy(directors = directors) }, null) }
+        val store = store("m")
+        runCurrent()
+        val row = store.state.value.info.single { it.label == T.discover.directors }
+        assertEquals(listOf("Ann", "Bo", "Cy").joinToString(T.detail.listSeparator), row.value)
+        assertEquals(listOf("Ann", "Bo", "Cy"), row.links.map { it.text })
+        assertEquals(listOf(Route.Person(serverId, "7", "Ann", "/ann"), null, Route.Person(serverId, "9", "Cy")), row.links.map { store.personRoute(it.credit) })
+    }
+
+    @Test
+    fun `an actor who also directs opens from each credit with its own line`() = runTest {
+        backend.detail = { _, _ ->
+            ItemWithOnDeck(item("m", MediaKind.MOVIE) { copy(roles = listOf(MediaRole("7", "Ann", "Hero")), directors = listOf(MediaRole("7", "Ann"))) }, null)
+        }
+        val store = store("m")
+        runCurrent()
+        assertEquals("Hero", store.personRoute(store.state.value.cast.single().credit!!)?.characterName)
+        assertNull(store.personRoute(store.state.value.info.single().links.single().credit)?.characterName)
+    }
+
+    @Test
+    fun `an actor in two roles opens each with that role and a blank id opens nothing`() = runTest {
+        val roles = listOf(MediaRole("7", "Ann", "Hero"), MediaRole("7", "Ann", "Twin"), MediaRole(" ", "Bo", "Guard"))
+        backend.detail = { _, _ -> ItemWithOnDeck(item("m", MediaKind.MOVIE) { copy(roles = roles) }, null) }
+        val store = store("m")
+        runCurrent()
+        assertEquals(listOf("Hero", "Twin", null), store.state.value.cast.map { store.personRoute(it.credit!!)?.characterName })
+    }
+
+    @Test
+    fun `directors without ids are plain text`() = runTest {
+        backend.detail = { _, _ -> ItemWithOnDeck(item("m", MediaKind.MOVIE) { copy(directors = listOf(MediaRole(null, "Ann"))) }, null) }
+        val store = store("m")
+        runCurrent()
+        val row = store.state.value.info.single { it.label == T.discover.director }
+        assertEquals("Ann", row.value)
+        assertEquals(emptyList(), row.links)
+    }
+
+    @Test
+    fun `offline only what the downloads can play is offered`() = runTest {
+        val movie = item("movie", MediaKind.MOVIE) { copy(mediaVersions = listOf(MediaVersion("a", videoResolution = "1080"), MediaVersion("b", videoResolution = "4k"))) }
         offlineSource = object : OfflineDetailSource {
-            override suspend fun metadata(serverId: ServerId, itemId: String) = show
+            override suspend fun metadata(serverId: ServerId, itemId: String) = if (itemId == "movie") movie else show
             override fun seasons(show: MediaItem) = emptyList<MediaItem>()
             override fun episodes(show: MediaItem) = emptyList<MediaItem>()
             override suspend fun onDeck(show: MediaItem) = null
             override fun artwork(serverId: ServerId, path: String?) = null
             override suspend fun downloadedVersion(item: MediaItem) = null
         }
-        val store = store("show", offline = true)
+        val shuffles = { deps: DetailDeps ->
+            DetailDeps(
+                deps.client, deps.watchActions, deps.watchState, deps.watchEvents, deps.deletions, deps.play, deps.cardOptions, deps.tv,
+                shuffle = { error("not shuffled in this test") },
+                offline = deps.offline,
+            )
+        }
+        val shows = store("show", offline = true, extra = shuffles)
+        val films = store("movie", offline = true, extra = shuffles)
         runCurrent()
-        store.shuffle()
+        assertFalse(shows.state.value.actions.shuffle)
+        assertEquals(emptyList(), films.state.value.actions.versions)
+    }
+
+    @Test
+    fun `offline a menu plays the download and the cast leads nowhere while the server is down`() = runTest {
+        val movie = item("movie", MediaKind.MOVIE) { copy(roles = listOf(MediaRole("a", "Ann"))) }
+        offlineSource = object : OfflineDetailSource {
+            override suspend fun metadata(serverId: ServerId, itemId: String) = movie
+            override fun seasons(show: MediaItem) = emptyList<MediaItem>()
+            override fun episodes(show: MediaItem) = emptyList<MediaItem>()
+            override suspend fun onDeck(show: MediaItem) = null
+            override fun artwork(serverId: ServerId, path: String?) = null
+            override suspend fun downloadedVersion(item: MediaItem) = null
+        }
+        val down = store("movie", offline = true, extra = { deps ->
+            DetailDeps({ null }, deps.watchActions, deps.watchState, deps.watchEvents, deps.deletions, deps.play, deps.cardOptions, deps.tv, offline = deps.offline)
+        })
+        val up = store("movie", offline = true)
         runCurrent()
-        assertEquals(T.mediaMenu.shuffleNotAvailableOffline, store.state.value.message)
-        store.messageShown()
-        assertNull(store.state.value.message)
+        assertTrue(down.menuPlace().offline)
+        assertEquals(listOf("Ann"), down.state.value.cast.map { it.name })
+        assertNull(down.personRoute(MediaRole("a", "Ann")))
+        assertEquals("a", up.personRoute(MediaRole("a", "Ann"))?.personId)
+    }
+
+    @Test
+    fun `the cast and the director lead nowhere while their server is registered but unusable and lead again once it is back`() = runTest {
+        val movie = item("movie", MediaKind.MOVIE) { copy(roles = listOf(MediaRole("a", "Ann")), directors = listOf(MediaRole("7", "Bo"))) }
+        backend.detail = { _, _ -> ItemWithOnDeck(movie, null) }
+        offlineSource = object : OfflineDetailSource {
+            override suspend fun metadata(serverId: ServerId, itemId: String) = movie
+            override fun seasons(show: MediaItem) = emptyList<MediaItem>()
+            override fun episodes(show: MediaItem) = emptyList<MediaItem>()
+            override suspend fun onDeck(show: MediaItem) = null
+            override fun artwork(serverId: ServerId, path: String?) = null
+            override suspend fun downloadedVersion(item: MediaItem) = null
+        }
+        serverUsable = false
+        // A download, and a title of a server that is offline or hidden from the profile.
+        for (store in listOf(store("movie", offline = true), store("movie"))) {
+            runCurrent()
+            assertEquals(listOf("Ann"), store.state.value.cast.map { it.name })
+            assertNull(store.state.value.cast.single().credit, "a plain card")
+            assertEquals(listOf("Bo"), store.state.value.info.map { it.value })
+            assertEquals(emptyList(), store.state.value.info.single().links, "a plain name")
+            assertNull(store.personRoute(MediaRole("a", "Ann")))
+        }
+
+        val down = store("movie", offline = true)
+        runCurrent()
+        serverUsable = true
+        serverChanges.emit(Unit)
+        runCurrent()
+
+        assertEquals("a", down.state.value.cast.single().credit?.let(down::personRoute)?.personId, "the open page links again")
+        assertEquals("7", down.state.value.info.single().links.singleOrNull()?.credit?.let(down::personRoute)?.personId)
+    }
+
+    @Test
+    fun `offline the director leads nowhere while the server is down`() = runTest {
+        val movie = item("movie", MediaKind.MOVIE) { copy(directors = listOf(MediaRole("7", "Ann"))) }
+        offlineSource = object : OfflineDetailSource {
+            override suspend fun metadata(serverId: ServerId, itemId: String) = movie
+            override fun seasons(show: MediaItem) = emptyList<MediaItem>()
+            override fun episodes(show: MediaItem) = emptyList<MediaItem>()
+            override suspend fun onDeck(show: MediaItem) = null
+            override fun artwork(serverId: ServerId, path: String?) = null
+            override suspend fun downloadedVersion(item: MediaItem) = null
+        }
+        val down = store("movie", offline = true, extra = { deps ->
+            DetailDeps({ null }, deps.watchActions, deps.watchState, deps.watchEvents, deps.deletions, deps.play, deps.cardOptions, deps.tv, offline = deps.offline)
+        })
+        val up = store("movie", offline = true)
+        runCurrent()
+        assertEquals(emptyList(), down.state.value.info.single().links)
+        assertEquals("7", up.personRoute(up.state.value.info.single().links.single().credit)?.personId)
     }
 
     @Test
@@ -1327,6 +1581,73 @@ class MediaDetailStoreTest {
         notifier.notifyWatched(other)
         runCurrent()
         assertEquals(true, store.state.value.related.single().items.single().watched)
+    }
+
+    @Test
+    fun `an episode row keeps its mark once another screen read the episode again`() = runTest {
+        scriptShow()
+        lateinit var known: WatchStateStore
+        val store = store("show", extra = { deps -> deps.also { known = it.watchState } })
+        runCurrent()
+        val episode = store.episodeItem("s1e1")!!
+        notifier.notifyWatched(episode, serverAcknowledged = true)
+        runCurrent()
+        known.recordObservations(listOf(ObservedRow(episode.copy(viewCount = 1), null)), known.observationWatermark, known.observationEpoch)
+        runCurrent()
+        assertTrue(store.state.value.episodes!!.rows.first().watched)
+    }
+
+    @Test
+    fun `episodes on their way while one is watched land with its mark`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        scriptShow(hold = mapOf("s1" to gate))
+        lateinit var known: WatchStateStore
+        val store = store("show", extra = { deps -> deps.also { known = it.watchState } })
+        runCurrent()
+        val episode = episodes(s1, 3, 0).first()
+        notifier.notifyWatched(episode, serverAcknowledged = true)
+        runCurrent()
+        known.recordObservations(listOf(ObservedRow(episode.copy(viewCount = 1), null)), known.observationWatermark, known.observationEpoch)
+        gate.complete(Unit)
+        runCurrent()
+        assertTrue(store.state.value.episodes!!.rows.first().watched)
+    }
+
+    @Test
+    fun `a Retry on its way while the item is played lands with the progress`() = runTest {
+        val film = item("m", MediaKind.MOVIE) { copy(durationMs = 100_000) }
+        backend.detail = { _, _ -> throw MediaServerHttpException(MediaServerHttpErrorType.CONNECTION_ERROR) }
+        lateinit var known: WatchStateStore
+        val store = store("m", seed = film, extra = { deps -> deps.also { known = it.watchState } })
+        runCurrent()
+        val gate = CompletableDeferred<Unit>()
+        backend.detail = { _, _ -> gate.await(); ItemWithOnDeck(film, null) }
+        store.retry()
+        runCurrent()
+        // The refresh the progress asks for fails; the Retry sent before it is what lands.
+        backend.detail = { _, _ -> error("down") }
+        notifier.notifyProgress(film, viewOffset = 25_000, isNowWatched = false, serverAcknowledged = true)
+        runCurrent()
+        known.recordObservations(listOf(ObservedRow(film, null)), known.observationWatermark, known.observationEpoch)
+        gate.complete(Unit)
+        runCurrent()
+        assertNull(store.state.value.loadError)
+        assertEquals(25_000, store.menuItem()?.viewOffsetMs)
+    }
+
+    @Test
+    fun `the held item keeps what was played of it when its own refresh fails and another screen read it`() = runTest {
+        backend.detail = { _, _ -> ItemWithOnDeck(item("m", MediaKind.MOVIE) { copy(durationMs = 100_000) }, null) }
+        lateinit var known: WatchStateStore
+        val store = store("m", extra = { deps -> deps.also { known = it.watchState } })
+        runCurrent()
+        val film = store.menuItem()!!
+        backend.detail = { _, _ -> error("down") }
+        notifier.notifyProgress(film, viewOffset = 25_000, isNowWatched = false, serverAcknowledged = true)
+        runCurrent()
+        known.recordObservations(listOf(ObservedRow(film, null)), known.observationWatermark, known.observationEpoch)
+        runCurrent()
+        assertEquals(25_000, store.menuItem()?.viewOffsetMs)
     }
 
     /** The ids of the episode rows shown. */

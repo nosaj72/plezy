@@ -122,10 +122,12 @@ data class DownloadsOptionsState(
  * A downloads content tab's grouping, sort and filters ([state]), restored from and saved to [prefs] under the tab's
  * section. Filters keep only the downloads' fields (unwatched, library) and never take the legacy shared library
  * filters; a stored library value is kept even before the downloads load (it then matches nothing until cleared).
+ * Choices are saved for [profileId], the profile whose screen this is, though another is active by the time a save
+ * runs (null: the active one).
  *
  * Call everything on the main thread.
  */
-class DownloadsTabOptions(val tab: DownloadsTab, private val prefs: LibraryPrefs, private val scope: CoroutineScope) {
+class DownloadsTabOptions(val tab: DownloadsTab, private val prefs: LibraryPrefs, private val profileId: String?, private val scope: CoroutineScope) {
     private val sectionId = requireNotNull(tab.sectionId) { "$tab has no options" }
     private val mutableState = MutableStateFlow(DownloadsOptionsState(tab.groupings.first()))
     val state: StateFlow<DownloadsOptionsState> = mutableState.asStateFlow()
@@ -189,7 +191,7 @@ class DownloadsTabOptions(val tab: DownloadsTab, private val prefs: LibraryPrefs
     fun selectGrouping(grouping: DownloadsGrouping) {
         if (grouping == mutableState.value.grouping || grouping !in tab.groupings) return
         mutableState.value = mutableState.value.copy(grouping = grouping)
-        save { prefs.setGrouping(sectionId, grouping.id) }
+        save { prefs.setGrouping(sectionId, grouping.id, profileId) }
     }
 
     /** Picks [sort]: the active one turns around, another starts in its own default direction. */
@@ -203,19 +205,19 @@ class DownloadsTabOptions(val tab: DownloadsTab, private val prefs: LibraryPrefs
         val current = mutableState.value
         if (current.sort?.key == sort.key && current.sortDescending == descending) return
         mutableState.value = current.copy(sort = sort, sortDescending = descending)
-        save { prefs.setSort(sectionId, sort.key, descending) }
+        save { prefs.setSort(sectionId, sort.key, descending, profileId) }
     }
 
     /** Back to the items' own order; the stored sort goes too, so it can't come back. */
     fun clearSort() {
         mutableState.value = mutableState.value.copy(sort = null, sortDescending = false)
-        save { prefs.clearSort(sectionId) }
+        save { prefs.clearSort(sectionId, profileId) }
     }
 
     fun setFilters(filters: List<LibraryFilter>) {
         if (filters == mutableState.value.filters) return
         mutableState.value = mutableState.value.copy(filters = filters.toList())
-        save { prefs.setFilters(filters, sectionId) }
+        save { prefs.setFilters(filters, sectionId, profileId) }
     }
 
     /** The filtered-empty state's action, and the filters' Clear all. */
@@ -291,7 +293,10 @@ fun libraryFilterValues(libraries: List<DownloadedLibrary>, serverNameOf: (Strin
  */
 data class DownloadsLibrarySection(val key: String, val title: String, val subtitle: String?, val items: List<MediaItem>)
 
-/** [items] in library sections by title (then key); [serverNameOf] names a server when an item doesn't. */
+/**
+ * [items] in library sections by title (then key); [serverNameOf] names a server as it is called now, the item's own
+ * name for it (from when it was downloaded) one that is gone.
+ */
 fun bucketDownloadsByLibrary(items: List<MediaItem>, serverNameOf: (String) -> String?): List<DownloadsLibrarySection> {
     val buckets = LinkedHashMap<String, MutableList<MediaItem>>()
     for (item in items) buckets.getOrPut(downloadLibraryFilterValue(item.serverId, item.libraryId)) { mutableListOf() } += item
@@ -299,7 +304,7 @@ fun bucketDownloadsByLibrary(items: List<MediaItem>, serverNameOf: (String) -> S
     return buckets.map { (key, bucket) ->
         val first = bucket.first()
         val libraryTitle = bucket.firstNotNullOfOrNull { it.libraryTitle }
-        val serverName = first.serverId?.let { first.serverName ?: serverNameOf(it) }
+        val serverName = first.serverId?.let { serverNameOf(it) ?: first.serverName }
         DownloadsLibrarySection(
             key = key,
             title = libraryTitle ?: serverName ?: T.downloads.unknownLibrary,

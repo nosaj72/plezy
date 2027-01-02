@@ -23,12 +23,19 @@ interface LinkProfiles {
     /** The main screen shows, no sign-in or required profile choice over it; [DeepLinks.pump] once it does. */
     val entered: Boolean
 
+    /** The picker a return to the app owes covers it: a link's profile is picked there, the active one's PIN asked too. */
+    val picking: Boolean
+
     val profiles: List<Profile>
 
     val activeProfileId: String?
 
+    /** The app is offline: a link opened now and acted on in the same profile waits for no server. */
+    val offline: Boolean
+
     /**
-     * Activates [profile], asking for its PIN when it is protected. Cancelled while it asks, it takes the PIN off the
+     * Activates [profile], asking for its PIN when it is protected, and closes the picker it was picked in ([picking];
+     * one still up otherwise stays). Cancelled while it asks, it takes the PIN off the
      * screen and changes nothing.
      */
     suspend fun switchTo(profile: Profile): ProfileSwitchResult
@@ -37,14 +44,18 @@ interface LinkProfiles {
     val switchCommitted: Boolean
 
     /**
-     * Returns once the app's screens are [profileId]'s: a switch starts them anew after it returns, which would take
-     * off (and end the video of) a link acted on before then.
+     * Returns once the app's screens are the active profile's and no switch covers them: a switch starts them anew
+     * after it returns, which would take off (and end the video of) a link acted on before then. True when they are
+     * [profileId]'s, false when another profile took its place.
      */
-    suspend fun awaitScreens(profileId: String)
+    suspend fun awaitScreens(profileId: String): Boolean
 }
 
-/** A profile session that acts on links: the main screen of [profileId]; [launch] acts on a link in it. */
-class LinkSession(val profileId: String?, val launch: suspend (DeepLink) -> Unit)
+/**
+ * A profile session that acts on links: the main screen of [profileId]; [launch] acts on a link in it, waiting for its
+ * server when told to.
+ */
+class LinkSession(val profileId: String?, val launch: suspend (link: DeepLink, waitsForServer: Boolean) -> Unit)
 
 /**
  * Receives `plezy://` links from every platform ([receive]) and hands each to its owner: one queue for all of them.
@@ -54,7 +65,7 @@ class LinkSession(val profileId: String?, val launch: suspend (DeepLink) -> Unit
  * ([cancel]), wherever it is, a PIN it waits at included; it reports nothing from then on. A link waits until the app
  * is [entered][LinkProfiles.entered]. A link that names a profile is applied first: at startup by the profile start, which activates that profile instead of the previous one and the picker
  * ([claimStartupProfile]/[settleStartupProfile]), and later through [host], which switches (a PIN still asked; backing
- * out drops the link). Only then does the attached [LinkSession] of that profile get the link. An unknown profile and
+ * out drops the link). Under the picker a return owes, that is a tap on the profile there. Only then does the attached [LinkSession] of that profile get the link. An unknown profile and
  * an invalid link are reported ([report]). External player return links go straight to [returnFromExternalPlayer].
  *
  * Main thread only.
@@ -87,9 +98,6 @@ class DeepLinks(
     private var lastUrl: String? = null
     private var lastUrlAt: TimeMark? = null
 
-    /** Whether a link is about to choose the profile: a profile picker must not ask over it. */
-    val selectsProfile: Boolean get() = switch != null || pending?.awaitsProfile == true
-
     /** Accepts [url] from any source. */
     fun receive(url: String) {
         val since = lastUrlAt?.elapsedNow()
@@ -117,7 +125,7 @@ class DeepLinks(
             return
         }
         cancel()
-        pending = PendingLink(link)
+        pending = PendingLink(link, openedOffline = host?.offline)
         pump()
     }
 
@@ -178,7 +186,12 @@ class DeepLinks(
         val pending = pending ?: return
         val session = session ?: return
         val host = host ?: return
-        if (!host.entered || switch != null) return
+        if (switch != null) return
+        if (!host.entered) {
+            // A profile that isn't there is reported once one is picked.
+            if (host.picking && pending.awaitsProfile) resolveLinkProfile(host.profiles, pending.link.profile!!)?.let { switchFor(pending, it, host) }
+            return
+        }
 
         if (pending.awaitsProfile) {
             val ref = pending.link.profile!!
@@ -198,10 +211,13 @@ class DeepLinks(
         // A session about to be replaced by a profile switch must not act.
         if (session.profileId != host.activeProfileId) return
         this.pending = null
+        // Taken as the link is handled: whatever turns offline or online while it waits for the screens. Online as it
+        // came or as it is handled, or after its own switch, it waits.
+        val waitsForServer = pending.switched || pending.openedOffline == false || !host.offline
         launched = scope.launch(sessionJob!!) {
             try {
-                session.profileId?.let { host.awaitScreens(it) }
-                session.launch(pending.link)
+                if (session.profileId?.let { host.awaitScreens(it) } == false) return@launch
+                session.launch(pending.link, waitsForServer)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -224,7 +240,9 @@ class DeepLinks(
             switch = null
             if (this@DeepLinks.pending === pending) {
                 if (result == ProfileSwitchResult.SWITCHED) {
-                    pending.awaitsProfile = false
+                    pending.switched = true
+                    // A return's picker, up by now or still to come, asks again: there the link picks its profile once more.
+                    pending.awaitsProfile = !host.entered
                 } else {
                     this@DeepLinks.pending = null
                     profileSwitchFailure(result, profile)?.let(report)
@@ -237,7 +255,12 @@ class DeepLinks(
         job.start()
     }
 
-    private class PendingLink(val link: DeepLink) {
+    /**
+     * [openedOffline]: the app was offline as the link came (null before a host could tell); [switched]: the link
+     * switched the profile. A link opened offline that stays in its profile waits for no server.
+     */
+    private class PendingLink(val link: DeepLink, val openedOffline: Boolean?) {
+        var switched = false
         /** The link names a profile that isn't applied yet. */
         var awaitsProfile: Boolean = link.profile != null
     }

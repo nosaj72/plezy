@@ -196,7 +196,7 @@ class PlexLibraryFiltersAndSortsTest {
     }
 
     @Test
-    fun appendsDateAddedPlaysAndUserRatingSortsOnlyForVideoLibraries() = runTest {
+    fun appendsDatePlaysAndUserRatingSortsOnlyForVideoLibraries() = runTest {
         fun client() = testPlexClient({ request ->
             if (request.path == "/library/sections/1/sorts") {
                 jsonResponse("""{"MediaContainer":{"Directory":[{"key":"titleSort","title":"Title","defaultDirection":"asc"}]}}""")
@@ -207,7 +207,7 @@ class PlexLibraryFiltersAndSortsTest {
 
         for (type in listOf("movie", "show", "clip")) {
             val sorts = client().fetchSortOptions("1", type)
-            assertEquals(listOf("titleSort", "addedAt", "viewCount", "userRating"), sorts.map { it.key }, type)
+            assertEquals(listOf("titleSort", "addedAt", "lastViewedAt", "viewCount", "userRating"), sorts.map { it.key }, type)
             val dateAdded = sorts.single { it.key == "addedAt" }
             assertEquals("addedAt:desc", dateAdded.descKey, type)
             assertEquals("desc", dateAdded.defaultDirection, type)
@@ -224,6 +224,7 @@ class PlexLibraryFiltersAndSortsTest {
                     """{"MediaContainer":{"Directory":[
                       {"key":"titleSort","title":"Title","defaultDirection":"asc"},
                       {"key":"addedAt","title":"Date Added","defaultDirection":"desc"},
+                      {"key":"lastViewedAt","title":"Date Viewed","descKey":"lastViewedAt:desc"},
                       {"key":"viewCount","title":"Plays","defaultDirection":"desc"}]}}""",
                 )
             } else {
@@ -231,7 +232,7 @@ class PlexLibraryFiltersAndSortsTest {
             }
         })
 
-        assertEquals(listOf("titleSort", "addedAt", "viewCount", "userRating"), client.fetchSortOptions("1", "movie").map { it.key })
+        assertEquals(listOf("titleSort", "addedAt", "lastViewedAt", "viewCount", "userRating"), client.fetchSortOptions("1", "movie").map { it.key })
     }
 
     @Test
@@ -269,7 +270,7 @@ class PlexLibraryFiltersAndSortsTest {
         val sorts = client.fetchSortOptions("1", "show")
 
         assertEquals(
-            listOf("titleSort", "addedAt", "episode.originallyAvailableAt", "originallyAvailableAt", "rating", "viewCount", "userRating"),
+            listOf("titleSort", "addedAt", "episode.originallyAvailableAt", "originallyAvailableAt", "rating", "lastViewedAt", "viewCount", "userRating"),
             sorts.map { it.key },
         )
     }
@@ -654,6 +655,18 @@ class PlexExternalIdsFetchTest {
     }
 
     @Test
+    fun severalItemsComeFromOneRequest() = runTest {
+        val requests = mutableListOf<HttpRequestData>()
+        val client = testPlexClient({ r ->
+            requests += r
+            jsonResponse("""{"MediaContainer":{"Metadata":[{"ratingKey":"2","type":"track","title":"Two"},{"ratingKey":"1","type":"track","title":"One"}]}}""")
+        })
+
+        assertEquals(listOf("2", "1"), client.fetchItems(listOf("1", "2", "3")).map { it.id })
+        assertEquals("/library/metadata/1,2,3", requests.single().url.encodedPath)
+    }
+
+    @Test
     fun aRowWithAnEmptyGuidArrayMeansNoIdsWithoutAnotherRequest() = runTest {
         val requests = mutableListOf<HttpRequestData>()
         val client = testPlexClient({ r ->
@@ -781,6 +794,7 @@ class PlexExternalIdsFetchTest {
             when (request.path) {
                 "/" -> jsonResponse("""{"MediaContainer":{"machineIdentifier":"$TEST_SERVER_ID"}}""")
                 "/media/providers" -> jsonResponse("""{"MediaContainer":{"MediaProvider":[]}}""")
+                "/:/prefs" -> jsonResponse("{}", 403)
                 else -> {
                     val token = request.headers["X-Plex-Token"]
                     val ids = request.path.removePrefix("/library/metadata/").split(",")
@@ -798,16 +812,17 @@ class PlexExternalIdsFetchTest {
         val client = homeUsersClient(reads)
 
         assertEquals(1, client.fetchExternalIds("7").tmdb)
-        assertTrue(client.applyProfileUpdate("token-b", scopeB))
-        assertEquals(2, client.fetchExternalIds("7").tmdb)
-        assertTrue(client.applyProfileUpdate("token-b", scopeB), "the same user again")
-        assertEquals(2, client.fetchExternalIds("7").tmdb)
+        val other = client.forProfile("token-b", scopeB, RecordingPlexClientEvents())
+        assertEquals(2, other.fetchExternalIds("7").tmdb)
+        assertTrue(other.applyToken("token-b"), "the same user again")
+        assertEquals(2, other.fetchExternalIds("7").tmdb)
+        assertEquals(1, client.fetchExternalIds("7").tmdb)
 
         assertEquals(listOf<Pair<String?, String>>("token-a" to "/library/metadata/7", "token-b" to "/library/metadata/7"), reads)
     }
 
     @Test
-    fun readsRunningOrQueuedAsTheHomeUserSwitchesStayThatUsers() = runTest {
+    fun readsRunningOrQueuedAsAnotherTokenIsAppliedStayUnderTheOldOne() = runTest {
         val reads = mutableListOf<Pair<String?, String>>()
         val gate = CompletableDeferred<Unit>()
         val client = homeUsersClient(reads, mapOf("1" to gate))
@@ -816,14 +831,14 @@ class PlexExternalIdsFetchTest {
         runCurrent()
         val queued = async { client.fetchExternalIds("7") }
         runCurrent()
-        assertTrue(client.applyProfileUpdate("token-b", scopeB))
-        val switched = async { client.fetchExternalIds("1") }
+        assertTrue(client.applyToken("token-b"))
+        val later = async { client.fetchExternalIds("1") }
         runCurrent()
         gate.complete(Unit)
 
         assertEquals(1, running.await().tmdb)
-        assertEquals(1, queued.await().tmdb, "asked before the switch, read as the first user")
-        assertEquals(2, switched.await().tmdb, "asked after it, never joining the first user's read")
+        assertEquals(1, queued.await().tmdb, "asked before it")
+        assertEquals(2, later.await().tmdb, "asked after it, never joining the read under the old token")
         assertEquals(
             setOf<Pair<String?, String>>("token-a" to "/library/metadata/1", "token-a" to "/library/metadata/7", "token-b" to "/library/metadata/1"),
             reads.toSet(),

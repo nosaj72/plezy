@@ -14,8 +14,7 @@ import UIKit
 /// - The Mac: the D-pad and the stick are the arrow keys, A is Space (Return in a text field, which it submits), X opens
 ///   the focused item's menu (`ItemMenuOpener`), B is Escape as the app's Back (`WindowBack`: also at Home's root, where
 ///   a keyboard's Escape only leaves full screen). A held 500 ms on an item with a menu opens the menu instead, and its
-///   release then does nothing. The arrows reach the app's buttons and cards as a keyboard's do: with the system's
-///   keyboard navigation on (System Settings → Keyboard), which AppKit reads from the system's settings alone. Nothing
+///   release then does nothing. The arrows reach the app's buttons and cards as a keyboard's do (`ArrowFocus`). Nothing
 ///   reaches the app while another app is active; a press hides the pointer until it moves, as a key does
 ///   (`KeyboardPointer`).
 /// - Apple TV: the focus engine moves for the D-pad, the stick, A and B itself; X opens the focused item's menu.
@@ -30,17 +29,56 @@ final class GamepadInput {
     /// The screens with top tabs on screen, which the shoulder buttons step through (`gamepadTabs`).
     let tabs = TabNavigation()
 
+    #if os(iOS)
+    /// The focused item's menu in each window, which X opens in the one in use: the latest focused value of the window's
+    /// root (`gamepadInput`).
+    let menus = NSMapTable<UIWindowScene, ItemMenuOpener>.weakToWeakObjects()
+
+    /// In each window the menu of the focused cell of a collection that opens its items' menus itself (the library grid,
+    /// `CardCollectionModel`), whose cards publish no focused value: kept while focus is on one of its cells.
+    let cellMenus = NSMapTable<UIWindowScene, ItemMenuOpener>.weakToWeakObjects()
+
+    fileprivate var focusedMenu: ItemMenuOpener? {
+        guard let scene = PlayerOrientation.activeScene else { return nil }
+        return menus.object(forKey: scene) ?? cellMenus.object(forKey: scene)
+    }
+    #else
     /// The focused item's menu, which X opens: the latest focused value of the app's root (`gamepadInput`).
     weak var menu: ItemMenuOpener?
 
-    #if os(iOS)
+    #if os(tvOS)
     /// The menu of the focused cell of a collection that opens its items' menus itself (the library grid,
     /// `CardCollectionModel`), whose cards publish no focused value: kept while focus is on one of its cells.
     weak var cellMenu: ItemMenuOpener?
 
-    private var focusedMenu: ItemMenuOpener? { menu ?? cellMenu }
+    fileprivate var focusedMenu: ItemMenuOpener? { menu ?? cellMenu }
     #else
-    private var focusedMenu: ItemMenuOpener? { menu }
+    fileprivate var focusedMenu: ItemMenuOpener? { menu }
+    #endif
+    #endif
+
+    #if os(tvOS)
+    /// Until when (system uptime) a Play/Pause is the X press's that opened a menu; no end while X is down. Kept from
+    /// the press on: the menu that opens takes the item's focus, and the Play/Pause may come as X goes up.
+    private var menuPressEnds: TimeInterval?
+    /// How long after X went up its Play/Pause may still come.
+    private static let playPauseLag: TimeInterval = 0.25
+
+    /// The system makes a Play/Pause of a controller's X too: true for one that belongs to a press that opened a menu,
+    /// which takes its place.
+    var menuTakesPlayPause: Bool {
+        if let menuPressEnds, ProcessInfo.processInfo.systemUptime < menuPressEnds { return true }
+        // Ahead of the button's own handler.
+        return focusedMenu != nil && GCController.controllers().contains { $0.extendedGamepad?.buttonX.isPressed == true }
+    }
+
+    private func noteMenuPress(down: Bool) {
+        if down {
+            menuPressEnds = focusedMenu == nil ? nil : .infinity
+        } else if menuPressEnds != nil {
+            menuPressEnds = ProcessInfo.processInfo.systemUptime + Self.playPauseLag
+        }
+    }
     #endif
 
     #if os(iOS)
@@ -93,6 +131,9 @@ final class GamepadInput {
     /// A button of a controller went `down` or up: the GameController handlers' entry, and a UI test's (DEBUG builds'
     /// `plezy://dev-gamepad` link), which has no controller to press.
     func button(_ button: GamepadButton, down: Bool) {
+        #if os(tvOS)
+        if button == .x { noteMenuPress(down: down) }
+        #endif
         navigator.button(button: button, down: down)
     }
 
@@ -103,12 +144,18 @@ final class GamepadInput {
 
     /// A controller went away.
     func disconnected() {
+        #if os(tvOS)
+        menuPressEnds = nil
+        #endif
         cancelHeldSelect()
         navigator.disconnected()
     }
 
     /// The app went inactive: a held button goes up with no press.
     private func unfocused() {
+        #if os(tvOS)
+        menuPressEnds = nil
+        #endif
         cancelHeldSelect()
         navigator.windowFocused = false
     }
@@ -249,10 +296,21 @@ final class GamepadInput {
         guard let window = NSApp.keyWindow else { return true }
         return window.sheetParent != nil || window.attachedSheet != nil
         #else
-        let windows = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }
-        return windows.contains { $0.rootViewController?.presentedViewController != nil }
+        return presented != nil
         #endif
     }
+
+    #if !os(macOS)
+    /// What is presented over the app's window, on iPhone and iPad the one in use.
+    fileprivate static var presented: UIViewController? {
+        #if os(iOS)
+        let window = PlayerOrientation.activeScene?.keyWindow
+        #else
+        let window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        #endif
+        return window?.rootViewController?.presentedViewController
+    }
+    #endif
 
     #if os(macOS)
     /// The key Select typed at its press, which its release lifts: Return into a text field, else Space, which presses
@@ -272,9 +330,10 @@ final class GamepadInput {
         case .right: .right
         default: nil
         }
-        // With no view the key's in the window (none focused yet), the first press focuses the window's first control,
-        // as Tab does.
-        if down, !repeating, let window = NSApp.keyWindow, window.firstResponder == nil || window.firstResponder === window {
+        // With no view the key's in a sheet (none focused yet), the first press focuses its first control, as Tab does;
+        // in the app's window the arrow goes into the page itself (`ArrowFocus`).
+        if down, !repeating, let window = NSApp.keyWindow, window.sheetParent != nil,
+           window.firstResponder == nil || window.firstResponder === window {
             MacKey.tab.post(down: true)
             MacKey.tab.post(down: false)
             return
@@ -313,7 +372,8 @@ private final class HeldSelect {
             try? await Task.sleep(for: .milliseconds(500))
             guard let self, !Task.isCancelled else { return }
             ended = true
-            menu?.open()
+            // Not the menu of an item, or of a window, that lost the focus meanwhile.
+            if let menu, menu === GamepadInput.shared.focusedMenu { menu.open() }
         }
     }
 
@@ -405,12 +465,21 @@ private struct GamepadInputHost: ViewModifier {
     let playerShown: Bool
 
     @FocusedValue(\.itemMenu) private var menu
+    #if os(iOS)
+    @Environment(\.windowScene) private var scene
+    #endif
 
     func body(content: Content) -> some View {
         content
+            #if os(iOS)
+            .onChange(of: [menu.map { ObjectIdentifier($0) }, scene.map { ObjectIdentifier($0) }], initial: true) {
+                if let scene { GamepadInput.shared.menus.setObject(menu, forKey: scene) }
+            }
+            #else
             .onChange(of: menu.map { ObjectIdentifier($0) }, initial: true) {
                 GamepadInput.shared.menu = menu
             }
+            #endif
             #if os(macOS)
             .onAppear { WindowBack.shared.action = { [app] keyboard in Self.back(app, keyboard: keyboard) } }
             // Escape on a focused SwiftUI view (a card) is its exit command, which goes no further up the responder
@@ -425,8 +494,10 @@ private struct GamepadInputHost: ViewModifier {
     #if os(macOS)
     /// Back from the window (`WindowBack`): the shell's (a screen pops, a destination's root goes to the first
     /// destination, the first's arms the exit, then quits), but for the keyboard's Escape at the first destination's
-    /// root outside a TV layout, which only takes the window out of full screen. The player takes its own Escape.
+    /// root outside a TV layout, which only takes the window out of full screen. The player takes its own Escape;
+    /// nothing goes back under a profile switch's cover.
     private static func back(_ app: AppModel, keyboard: Bool) {
+        if app.profileSession.state.covered { return }
         if BackStackLayout.companion.of(backStack: app.backStack).screens.last is RoutePlayer { return }
         let shell = app.session.shell
         if keyboard, !app.appearance.state.tv, shell.atFirstRoot {
@@ -437,10 +508,14 @@ private struct GamepadInputHost: ViewModifier {
     }
     #elseif os(iOS)
     /// A controller's B: closes the sheet or cover over the app, else the shell's Back short of its root, where iPhone and
-    /// iPad have no exit to arm.
+    /// iPad have no exit to arm. The cover the profile picker lies in stays: only what it presents (a PIN) closes. Under a
+    /// profile switch's cover it does nothing (the PIN has its own Cancel).
     private static func back(_ app: AppModel) {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        if let root = scenes.compactMap(\.keyWindow?.rootViewController).first, let presented = root.presentedViewController {
+        if app.profileSession.state.covered { return }
+        let layout = BackStackLayout.companion.of(backStack: app.backStack)
+        let pickerInCover = !layout.cover.isEmpty && (layout.screens.last is RoutePlayer || layout.screens.last is RouteNowPlaying)
+        let top = GamepadInput.presented
+        if let presented = pickerInCover ? top?.presentedViewController : top {
             presented.dismiss(animated: true)
             return
         }
@@ -457,6 +532,11 @@ private struct GamepadTabs<Tab: Equatable>: ViewModifier {
     let select: (Tab) -> Void
 
     @State private var screen = Screen()
+    /// Off under a cover that disables the screens (a profile switch's, the profile picker's).
+    @Environment(\.isEnabled) private var isEnabled
+    #if os(iOS)
+    @Environment(\.windowScene) private var scene
+    #endif
 
     /// What the shared `TabScreen` reads at a press: this view's latest.
     @MainActor
@@ -466,6 +546,14 @@ private struct GamepadTabs<Tab: Equatable>: ViewModifier {
         var tabs: () -> [Tab] = { [] }
         var selected: () -> Tab? = { nil }
         var select: (Tab) -> Void = { _ in }
+        #if os(iOS)
+        weak var scene: UIWindowScene?
+
+        /// Its window is the one in use: another window's screen has the same tabs.
+        private var inUse: Bool { scene != nil && scene === PlayerOrientation.activeScene }
+        #else
+        private let inUse = true
+        #endif
 
         /// The tabs by index, as `TabNavigation` takes any screen's.
         lazy var tab = TabScreen<AnyObject>(
@@ -478,7 +566,7 @@ private struct GamepadTabs<Tab: Equatable>: ViewModifier {
                 let list = tabs()
                 if let index = (index as? KotlinInt)?.intValue, list.indices.contains(index) { select(list[index]) }
             },
-            isActive: { [unowned self] in KotlinBoolean(value: shown && enabled && !Self.presenting) }
+            isActive: { [unowned self] in KotlinBoolean(value: shown && enabled && inUse && !Self.presenting) }
         )
 
         /// A sheet, alert, menu or cover is up over the window, which the screen under it doesn't see.
@@ -487,17 +575,19 @@ private struct GamepadTabs<Tab: Equatable>: ViewModifier {
             guard let window = NSApp.keyWindow else { return true }
             return window.attachedSheet != nil || window.sheetParent != nil
             #else
-            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            return scenes.compactMap(\.keyWindow?.rootViewController).first?.presentedViewController != nil
+            return GamepadInput.presented != nil
             #endif
         }
     }
 
     func body(content: Content) -> some View {
-        screen.enabled = enabled
+        screen.enabled = enabled && isEnabled
         screen.tabs = tabs
         screen.selected = selected
         screen.select = select
+        #if os(iOS)
+        screen.scene = scene
+        #endif
         return content
             .onAppear {
                 screen.shown = true

@@ -9,6 +9,7 @@ import com.edde746.plezy.backend.net.MediaServerResponse
 import com.edde746.plezy.backend.net.encodeQueryParameters
 import com.edde746.plezy.backend.net.throwIfHttpError
 import com.edde746.plezy.log.Log
+import com.edde746.plezy.log.LogRedaction
 import com.edde746.plezy.model.AccountPreferences
 import com.edde746.plezy.model.AccountPreferencesCapabilities
 import com.edde746.plezy.model.AccountPreferencesPatch
@@ -16,10 +17,12 @@ import com.edde746.plezy.model.AccountPreferencesSource
 import com.edde746.plezy.plex.PLEX_PRODUCT
 import com.edde746.plezy.plex.PlexHome
 import com.edde746.plezy.plex.PlexServer
+import com.edde746.plezy.plex.PlexServerFormatException
 import com.edde746.plezy.plex.flexInt
 import com.edde746.plezy.plex.parsePlexSwitchAuthToken
 import com.edde746.plezy.plex.stringOrNull
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
@@ -33,6 +36,9 @@ data class PlexPin(val id: Int, val code: String)
 
 /** plex.tv listed servers but none of them parsed. */
 class PlexServerParsingException(message: String) : Exception(message)
+
+/** plex.tv listed servers but none of them parsed, at least one only for want of a usable connection. */
+class PlexNoServerAddressException(message: String) : Exception(message)
 
 /**
  * plex.tv's account API (v2): PIN sign-in, token checks, the account's servers and Home users, Home user switches and
@@ -65,7 +71,10 @@ class PlexAuthService(
         put("X-Plex-Client-Identifier", clientIdentifier)
         put("X-Plex-Platform", platform)
         deviceName?.let { put("X-Plex-Device-Name", it) }
-        authToken?.let { put("X-Plex-Token", it) }
+        authToken?.let {
+            LogRedaction.registerToken(it)
+            put("X-Plex-Token", it)
+        }
     }
 
     private suspend fun getUser(authToken: String): MediaServerResponse =
@@ -138,7 +147,8 @@ class PlexAuthService(
             token = try {
                 checkPin(pinId)
             } catch (e: MediaServerHttpException) {
-                if (!e.isTransient) throw e
+                val busy = e.statusCode == 429 || e.statusCode in 500..599
+                if (!e.isTransient && !busy) throw e
                 null
             }
             if (token == null) {
@@ -151,8 +161,9 @@ class PlexAuthService(
 
     /**
      * The account's servers (`/resources`, `provides == "server"`). A server that doesn't parse is skipped; when every
-     * listed server is malformed, [PlexServerParsingException]. No servers at all is an empty list; the product and
-     * role of each device plex.tv listed instead are logged.
+     * listed server is malformed, [PlexNoServerAddressException] if one of them lacks only a usable connection, else
+     * [PlexServerParsingException]. No servers at all is an empty list; the product and role of each device plex.tv
+     * listed instead are logged.
      */
     suspend fun fetchServers(authToken: String): List<PlexServer> {
         val response = getClientsApi("/resources?includeHttps=1&includeRelay=1&includeIPv6=1", authToken)
@@ -164,14 +175,17 @@ class PlexAuthService(
         if (listed.isEmpty() && devices.isNotEmpty()) {
             Log.w(TAG) { "plex.tv listed no server: ${devices.joinToString { "${it["product"].stringOrNull()} (${it["provides"].stringOrNull()})" }}" }
         }
+        var noAddress = false
         for (resource in listed) {
             try {
                 servers += PlexServer.fromJson(resource)
-            } catch (e: IllegalArgumentException) {
-                Log.w(TAG, e) { "Skipping a malformed Plex server" }
+            } catch (e: PlexServerFormatException) {
+                Log.w(TAG) { "Skipping a malformed Plex server: ${e.message}" }
+                if (e.lacksOnlyConnections) noAddress = true
             }
         }
         if (servers.isEmpty() && listed.isNotEmpty()) {
+            if (noAddress) throw PlexNoServerAddressException("No valid servers found. At least one of ${listed.size} server(s) lacks only a usable address.")
             throw PlexServerParsingException("No valid servers found. All ${listed.size} server(s) have malformed data.")
         }
         return servers
@@ -220,6 +234,7 @@ class PlexAuthService(
      * query only (the headers carry nothing but `Accept`), [pin] included when given; there is no plex.tv fallback.
      */
     suspend fun switchToUser(userUuid: String, currentToken: String, pin: String? = null): String {
+        LogRedaction.registerToken(currentToken)
         val query = mapOf(
             "includeSubscriptions" to "1",
             "includeProviders" to "1",
@@ -241,6 +256,21 @@ class PlexAuthService(
         )
         throwIfHttpError(response)
         return parsePlexSwitchAuthToken(response.data as? JsonObject ?: throw IllegalArgumentException("Plex /switch response is not an object"))
+            .also(LogRedaction::registerToken)
+    }
+
+    /**
+     * `DELETE /users/signout`: plex.tv revokes [authToken] and takes the device off the account's list. Best effort, for
+     * an account being removed: a failure is only logged.
+     */
+    suspend fun signOut(authToken: String) {
+        try {
+            throwIfHttpError(client.delete("$PLEX_API/users/signout", headers = commonHeaders(authToken), timeout = MediaServerTimeouts.PLEX_TV_RECEIVE))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG, e) { "sign-out failed (best effort)" }
+        }
     }
 
     private companion object {

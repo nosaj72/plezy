@@ -1,5 +1,6 @@
 package com.edde746.plezy.profiles
 
+import com.edde746.plezy.backend.HealthStatus
 import com.edde746.plezy.backend.MediaServerHttpException
 import com.edde746.plezy.data.connections.ConnectionStore
 import com.edde746.plezy.data.connections.StoredConnection
@@ -11,8 +12,10 @@ import com.edde746.plezy.plex.tv.PlexAccountConnection
 import com.edde746.plezy.plex.tv.PlexAuthService
 import com.edde746.plezy.plex.tv.PlexHomeSwitchResult
 import com.edde746.plezy.plex.tv.PlexHomeSwitchStatus
+import com.edde746.plezy.plex.tv.PlexNoServerAddressException
 import com.edde746.plezy.plex.tv.switchPlexHomeUserWithPin
 import com.edde746.plezy.servers.childScope
+import com.edde746.plezy.servers.Connectivity
 import com.edde746.plezy.servers.MultiServerManager
 import com.edde746.plezy.servers.PlexTvUser
 import com.edde746.plezy.servers.MultiServerStore
@@ -24,25 +27,34 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * How binding the active profile's servers stands. [binding] while a bind runs; [bound] once a bind has finished (false
  * before the binder's first bind, while the servers aren't the profile's yet); then [succeeded] tells whether the
  * profile got what it needs (a local profile without connections succeeds with no servers). A failed bind is
  * [connectivityOnlyFailure] when the profile expected servers, reached none, and none refused it: offline, not
- * signed out.
+ * signed out; and [noServerAddress] when plex.tv listed servers of the profile, none with a usable address.
  */
 data class ProfileBindState(
     val binding: Boolean = false,
     val succeeded: Boolean = true,
     val connectivityOnlyFailure: Boolean = false,
+    val noServerAddress: Boolean = false,
     val bound: Boolean = false,
+    /** The last bind connected nothing: the servers wait for the profile picker. */
+    val awaitsPick: Boolean = false,
+    /** The profile the bind is or was for: what the servers answer once it settled is that profile's. */
+    val profileId: String? = null,
 ) {
     /** A bind runs or none has finished yet: the servers may still answer as no profile or the previous one. */
     val unsettled: Boolean get() = binding || !bound
@@ -75,6 +87,7 @@ class ActiveProfileBinder(
     private val servers: MultiServerStore,
     private val plexAuth: suspend () -> PlexAuthService,
     private val shouldDeferInitialBind: suspend (Profile) -> Boolean,
+    private val connectivityChanges: Flow<Connectivity>,
     scope: CoroutineScope,
     private val clock: Clock,
 ) {
@@ -93,10 +106,20 @@ class ActiveProfileBinder(
     // The profile whose last bind failed: a passive change never retries it, as that could ask for a PIN unprompted.
     private var lastFailedProfileId: String? = null
     private var lastFailureConnectivityOnly = false
+    private var lastFailureNoServerAddress = false
+    private var awaitsPick = false
     private var pendingRebind = false
     private var pendingSameIdRebind = false
+    private var networkCameUp = false
+
+    // The next pass repeats a failed one because the network came up: it asks for no PIN, and uses the token the
+    // failed one had for the profile.
+    private var networkRetry = false
     private var bindGeneration = 0
     private var hasBoundOnce = false
+
+    // A profile was picked, or none has to be: no later bind waits for the picker, also when this one failed.
+    private var hasTriedBind = false
     private var initialBindMayPromptPin = true
     private val plexHomePreVerified = HashSet<String>()
     private val userInitiatedActivations = HashSet<String>()
@@ -127,6 +150,31 @@ class ActiveProfileBinder(
         markBindingStarted()
         provider.onActiveChanged = ::onActiveChanged
         work.launch { rebind() }
+        work.launch {
+            connectivityChanges.collectLatest {
+                delay(NETWORK_SETTLES)
+                if (switching) {
+                    networkCameUp = it.hasNetwork
+                } else if (it.hasNetwork && failedUnregistered()) {
+                    work.launch { retryForNetwork() }
+                }
+            }
+        }
+    }
+
+    /**
+     * The last bind failed offline before registering every server (a Plex token plex.tv couldn't be asked for): the
+     * manager reconnects only registered ones, so the profile takes a bind once the network is up.
+     */
+    private fun failedUnregistered(): Boolean {
+        if (!lastFailureConnectivityOnly) return false
+        val registered = manager.registeredServerIds.toSet()
+        return servers.state.value.expectedServerIds.any { it !in registered }
+    }
+
+    private suspend fun retryForNetwork() {
+        networkRetry = true
+        rebindActive()
     }
 
     /** The outcome of the bind running now, or of the last one. */
@@ -182,19 +230,23 @@ class ActiveProfileBinder(
             pendingRebind = true
             return
         }
-        if (id == lastBoundProfileId) return
-        if (id != null && id == lastFailedProfileId) return
+        // No profile always takes its pass: the servers of the one that went are dropped, also after a failed bind.
+        if (id != null && (id == lastBoundProfileId || id == lastFailedProfileId)) return
         // Undispatched: the bind is marked started before the change's caller goes on.
         work.launch(start = CoroutineStart.UNDISPATCHED) { rebind() }
     }
 
     private fun markBindingStarted() {
-        if (state.value.binding) return
-        state.value = ProfileBindState(binding = true, bound = state.value.bound)
+        val profileId = provider.active.value?.id
+        if (state.value.binding && state.value.profileId == profileId) return
+        state.value = ProfileBindState(binding = true, bound = state.value.bound, profileId = profileId)
     }
 
     private fun markBindingFinished(success: Boolean) {
-        state.value = ProfileBindState(binding = false, succeeded = success, connectivityOnlyFailure = !success && lastFailureConnectivityOnly, bound = true)
+        state.value = ProfileBindState(
+            binding = false, succeeded = success, connectivityOnlyFailure = !success && lastFailureConnectivityOnly,
+            noServerAddress = !success && lastFailureNoServerAddress, bound = true, awaitsPick = awaitsPick, profileId = bindingProfileId,
+        )
     }
 
     private suspend fun rebind() {
@@ -207,8 +259,12 @@ class ActiveProfileBinder(
             do {
                 pendingRebind = false
                 pendingSameIdRebind = false
+                networkCameUp = false
                 success = runRebindOnce()
-            } while (pendingSameIdRebind || (pendingRebind && provider.active.value?.id != lastBoundProfileId))
+                if (networkCameUp && failedUnregistered()) retryForNetwork()
+                // A change during the pass gets a pass of its own, also back to the profile bound before: the
+                // superseded pass may have touched its servers already.
+            } while (pendingSameIdRebind || pendingRebind)
         } finally {
             markBindingFinished(success)
             bindingProfileId = null
@@ -218,11 +274,18 @@ class ActiveProfileBinder(
 
     private suspend fun runRebindOnce(): Boolean {
         bindingProfileId = provider.active.value?.id
+        markBindingStarted()
         val generation = ++bindGeneration
+        val retry = networkRetry
+        networkRetry = false
+        val triedToken = provider.active.value?.let { active -> plexBindTokens[active.parentConnectionId]?.profileId == active.id } == true
         plexBindTokens.clear()
         var success = false
         lastFailureConnectivityOnly = false
+        lastFailureNoServerAddress = false
+        awaitsPick = false
         var attemptedProfileId: String? = null
+        var swept = false
         try {
             val profile = provider.active.value
             if (profile == null) {
@@ -233,20 +296,23 @@ class ActiveProfileBinder(
             }
             attemptedProfileId = profile.id
             val userInitiated = userInitiatedActivations.remove(profile.id)
-            if (!userInitiated && !hasBoundOnce && deferInitialBind(profile)) {
+            if (!userInitiated && !hasTriedBind && deferInitialBind(profile)) {
                 Log.i(TAG) { "Deferring the first bind of ${profile.displayName} until a profile is picked" }
                 clearBoundServers()
+                awaitsPick = true
                 attemptedProfileId = null
                 success = true
                 return true
             }
+            hasTriedBind = true
             Log.i(TAG) { "Binding ${profile.displayName} (${profile.id})" }
+            val bind = manager.beginBind()
             val joinRows = bindings.listForProfile(profile.id)
             val connectionsById = connections.list().associateBy { it.id }
             if (!isCurrentBind(profile.id, generation)) return false
 
             // Only a bind the user started, or the session's first, may ask for a PIN.
-            val allowPinPrompt = userInitiated || (!hasBoundOnce && initialBindMayPromptPin)
+            val allowPinPrompt = userInitiated || (!retry && !hasBoundOnce && initialBindMayPromptPin)
             initialBindMayPromptPin = true
 
             val profileServers = expectedServerIds(profile, joinRows, connectionsById)
@@ -257,7 +323,7 @@ class ActiveProfileBinder(
 
             val results = coroutineScope {
                 listOfNotNull(
-                    (profile as? PlexHomeProfile)?.let { async { bindPlexHome(it, joinRows, connectionsById, allowPinPrompt, generation) } },
+                    (profile as? PlexHomeProfile)?.let { async { bindPlexHome(it, joinRows, connectionsById, allowPinPrompt, retry && triedToken, generation) } },
                     async { bindJoinRows(profile, joinRows, connectionsById, allowPinPrompt, generation) },
                 ).awaitAll()
             }
@@ -279,6 +345,9 @@ class ActiveProfileBinder(
                 }
             }
 
+            if (visible.isEmpty()) manager.awaitFirstConnect(expected, bind)
+            if (!isCurrentBind(profile.id, generation)) return false
+
             // Read before the sweep: removing a server forgets its refusal.
             val refused = manager.refusedServerIds
             for (serverId in manager.registeredServerIds) {
@@ -286,6 +355,9 @@ class ActiveProfileBinder(
                 if (belongs && !manager.isRegisteredForOtherProfile(serverId, profile.id, mediaBrowserIds)) continue
                 manager.removeServer(serverId)
             }
+            swept = true
+            // One whose attempt outlasted its own bind may have answered while the others were still at theirs.
+            manager.answeredServerIds(expected, bind).filterTo(visible) { it in manager.registeredServerIds }
             manager.setServerOrder(expected.toList())
             servers.setExpectedVisibleServerIds(expected)
             servers.setVisibleServerIds(visible)
@@ -293,19 +365,25 @@ class ActiveProfileBinder(
             // by these very probes.
             manager.retryOfflinePlexServers()
             success = (profile is LocalProfile && !localWithRows) || visible.isNotEmpty()
-            if (!success) lastFailureConnectivityOnly = expected.isNotEmpty() && expected.none { it in refused }
+            if (!success) {
+                lastFailureConnectivityOnly = expected.isNotEmpty() && expected.none { it in refused }
+                lastFailureNoServerAddress = results.any { it.noServerAddress }
+            }
             if (success) hasBoundOnce = true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, e) { "Binding the active profile failed" }
             success = false
+            // Stopped before the sweep: the servers may still be another profile's, and would answer as this one's.
+            if (!swept && attemptedProfileId != lastBoundProfileId) clearBoundServers()
         } finally {
             if (success) {
                 lastBoundProfileId = attemptedProfileId
                 lastFailedProfileId = null
             } else {
-                if (lastBoundProfileId == attemptedProfileId) lastBoundProfileId = null
+                // The pass left its own servers, or none: going back to the profile bound before takes a bind.
+                lastBoundProfileId = null
                 lastFailedProfileId = attemptedProfileId
             }
             Log.i(TAG) { "Bind of $attemptedProfileId settled: success=$success" }
@@ -351,6 +429,7 @@ class ActiveProfileBinder(
         joinRows: List<ProfileConnection>,
         connectionsById: Map<String, StoredConnection>,
         allowPinPrompt: Boolean,
+        reuseToken: Boolean,
         generation: Int,
     ): BindResult {
         val parentId = profile.parentConnectionId
@@ -369,7 +448,7 @@ class ActiveProfileBinder(
         if (!isCurrentBind(profile.id, generation)) return BindResult.EMPTY
         val preVerified = plexHomePreVerified.remove(profile.id)
         val allowPin = allowPinPrompt || preVerified
-        val useCache = shouldUsePlexHomeTokenCache(preVerified, hasBoundOnce)
+        val useCache = reuseToken || shouldUsePlexHomeTokenCache(preVerified, hasBoundOnce)
         val cachedToken = if (useCache) joinRows.firstOrNull { it.connectionId == parentId }?.userToken?.ifEmpty { null } else null
         return bindPlexWithTokenPolicy(
             auth = auth,
@@ -440,6 +519,7 @@ class ActiveProfileBinder(
             visible = results.flatMapTo(HashSet()) { it.visible },
             expected = expected + results.flatMap { it.expected },
             discovered = results.fold(emptyMap()) { all, result -> all + result.discovered },
+            noServerAddress = results.any { it.noServerAddress },
         )
     }
 
@@ -525,7 +605,8 @@ class ActiveProfileBinder(
             if (usingCachedToken) {
                 optimistic = bindOptimisticallyFromCache(account, user, profileId, profileLabel)
                 if (!isCurrentBind(profileId, generation)) return BindResult.EMPTY
-                if (optimistic != null && optimistic.visible == account.servers.map { it.serverId }.toSet()) {
+                // Every stored server was tried and one is there: plex.tv's list is applied once it comes.
+                if (optimistic != null && optimistic.visible.isNotEmpty() && optimistic.expected == account.servers.map { it.serverId }.toSet()) {
                     reconcileWhenFetchLands(fetch, stored, account, user, profileId, profileLabel, generation, invalidateCachedToken)
                     markUsed?.invoke()
                     return optimistic
@@ -573,15 +654,16 @@ class ActiveProfileBinder(
                 }
                 FetchStatus.TRANSIENT_FAILURE -> {
                     Log.w(TAG, outcome.error) { "plex.tv couldn't be reached for $profileLabel: using the stored servers" }
+                    val noServerAddress = outcome.error is PlexNoServerAddressException
                     if (optimistic != null) {
                         if (optimistic.visible.isNotEmpty()) markUsed?.invoke()
-                        return optimistic
+                        return optimistic.copy(noServerAddress = noServerAddress)
                     }
                     val compatible = cachedServersCompatibleWith(account, token, profileLabel)
                     val result = connectFromServers(account, user, compatible, profileLabel, profileId)
                     if (!isCurrentBind(profileId, generation)) return BindResult.EMPTY
                     if (result.visible.isNotEmpty()) markUsed?.invoke()
-                    return result
+                    return result.copy(noServerAddress = noServerAddress)
                 }
                 FetchStatus.CANCELLED -> return BindResult.EMPTY
                 FetchStatus.FAILURE -> {
@@ -736,11 +818,11 @@ class ActiveProfileBinder(
     }
 
     private suspend fun bindMediaBrowser(connection: JellyfinConnection, profileId: String, generation: Int): BindResult {
-        val online = manager.addMediaBrowserConnection(connection)
+        val health = manager.addMediaBrowserConnection(connection)
         val serverId = connection.serverId
         if (!isCurrentBind(profileId, generation)) return BindResult(emptySet(), setOf(serverId))
         // A refusing server stays visible, so its banner shows instead of the server vanishing.
-        if (online || serverId in manager.refusedServerIds) return BindResult.visible(setOf(serverId))
+        if (health != null && health != HealthStatus.OFFLINE) return BindResult.visible(setOf(serverId))
         return BindResult(emptySet(), setOf(serverId))
     }
 
@@ -770,6 +852,8 @@ class ActiveProfileBinder(
         val expected: Set<ServerId>,
         // Fresh server lists by Plex account id, from this bind's plex.tv answers.
         val discovered: Map<String, Set<ServerId>> = emptyMap(),
+        // plex.tv listed servers, none with a usable address.
+        val noServerAddress: Boolean = false,
     ) {
         companion object {
             val EMPTY = BindResult(emptySet(), emptySet())
@@ -792,6 +876,9 @@ class ActiveProfileBinder(
 
     private companion object {
         const val TAG = "ProfileBinder"
+
+        /** From a network coming up until it is asked: it may still be finding its way. */
+        val NETWORK_SETTLES = 2.seconds
     }
 }
 

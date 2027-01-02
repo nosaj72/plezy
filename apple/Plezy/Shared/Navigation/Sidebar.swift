@@ -27,8 +27,9 @@ struct Sidebar: View {
     @State private var hiddenOpen = false
     #if os(macOS)
     /// The list has the keyboard's focus (a click on a row, Tab), where Up and Down pick the row before or after the
-    /// selected one, as a selecting list's arrows do.
+    /// selected one, as a selecting list's arrows do, and Right (toward the page) and Return go into the page.
     @FocusState private var listFocused: Bool
+    @Environment(\.layoutDirection) private var layoutDirection
     #endif
 
     var body: some View {
@@ -64,6 +65,9 @@ struct Sidebar: View {
             .onKeyPress(keys: [.upArrow, .downArrow]) { press in
                 step(press.key == .downArrow ? 1 : -1)
                 return .handled
+            }
+            .onKeyPress(keys: [layoutDirection == .leftToRight ? .rightArrow : .leftArrow, .return]) { _ in
+                ArrowFocus.shared.enterPage() ? .handled : .ignored
             }
         #else
         List(selection: Binding(get: { selection }, set: { if let tab = $0 { selection = tab } })) { listRows }
@@ -272,7 +276,6 @@ struct ProfileHeader: View {
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .disabled(state.switching)
         .accessibilityLabel(state.active?.name ?? T.shared.profiles.sectionTitle)
         .accessibilityValue(offline ? T.shared.downloads.syncRuleOffline : "")
         .accessibilityIdentifier("nav.profile")
@@ -419,8 +422,8 @@ struct ShellNoticeLine: View {
 }
 
 extension View {
-    /// What the profile menu shows over the app: "Switching profile…" while a switch runs, Log out's question, a failed
-    /// switch's message (a toast in the band `relay` names). Identifier `nav.switching`.
+    /// What the profile menu shows over the app: Log out's question, a failed switch's message (a toast in the band
+    /// `relay` names).
     func userMenuNotices(_ app: AppModel, relay: ToastRelay) -> some View {
         modifier(UserMenuNotices(app: app, relay: relay))
     }
@@ -434,15 +437,6 @@ private struct UserMenuNotices: ViewModifier {
         let state = app.userMenu.state
         let store = app.session.userMenu
         content
-            .overlay {
-                if state.switching {
-                    ZStack {
-                        Palette.background.opacity(0.85).ignoresSafeArea()
-                        ProgressView(T.shared.profiles.switchingProfile)
-                    }
-                    .accessibilityIdentifier("nav.switching")
-                }
-            }
             .confirmation(state.confirm?.dialog, onConfirm: { store.confirm() }, onCancel: { store.dismissConfirm() })
             .toast(state.message, id: "nav.profile.message", in: relay) { store.messageShown() }
     }

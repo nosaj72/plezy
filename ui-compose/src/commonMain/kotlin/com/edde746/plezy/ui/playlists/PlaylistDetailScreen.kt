@@ -84,7 +84,6 @@ import dev.edde746.focus.RestoreFocus
 import dev.edde746.focus.rememberFocus
 import dev.edde746.focus.rememberFocusMemory
 import com.edde746.plezy.ui.icons.PlezyIcons
-import com.edde746.plezy.ui.navigation.statusBarOverlap
 import com.edde746.plezy.ui.probe.layoutProbe
 import com.edde746.plezy.ui.theme.LocalAppearance
 import com.edde746.plezy.ui.theme.LocalPlezyDimens
@@ -127,7 +126,7 @@ internal fun PlaylistPage(store: PlaylistDetailStore, onBack: () -> Unit, modifi
         if (state.editing) doneFocus.requestFocus() else if (wasEditing && state.canPlay) playFocus.requestFocus()
         wasEditing = state.editing
     }
-    Column(modifier.fillMaxSize().padding(top = statusBarOverlap).layoutProbe("playlist", reportsFocus = false)) {
+    Column(modifier.fillMaxSize().layoutProbe("playlist", reportsFocus = false)) {
         val list = rememberLazyListState()
         val grid = rememberLazyGridState()
         ScreenHeader(
@@ -192,7 +191,10 @@ internal fun PlaylistPage(store: PlaylistDetailStore, onBack: () -> Unit, modifi
                         onRetryMore = store::retryMore,
                     )
                 }
-                else -> PlaylistRows(state.rows, state.editing, state.editable, state.moving, store, memory, state.loadingMore, state.moreError, handles, list)
+                else -> PlaylistRows(
+                    state.rows, state.editing, state.editable, state.moving, store, memory, state.loadingMore, state.moreError, handles, list,
+                    up = playFocus.takeIf { state.canPlay && !state.editing },
+                )
             }
         }
     }
@@ -275,8 +277,9 @@ internal fun PlaylistRows(
     moreError: String?,
     handles: EditHandles,
     list: LazyListState = rememberLazyListState(),
+    up: FocusRequester? = null,
 ) {
-    val reorder = rememberReorderState(0.dp)
+    val reorder = rememberReorderState(list, 0.dp)
     // Resolved by key against the rows as they are at the drop.
     val current by rememberUpdatedState(rows)
     val drop = { key: String, to: Int ->
@@ -297,7 +300,8 @@ internal fun PlaylistRows(
                 moving = moving == index,
                 store = store,
                 handles = handles,
-                focus = Modifier.rememberFocus(memory, row.key),
+                // Up from the first entry goes to [up] (Play), not by geometry to whichever action sits over the row's middle.
+                focus = Modifier.rememberFocus(memory, row.key).then(if (index == 0 && up != null) Modifier.focusProperties { this.up = up } else Modifier),
                 modifier = Modifier
                     .then(if (reorder.dragging == null) Modifier.animateItem() else Modifier)
                     .reorderItem(reorder, row.key, index),

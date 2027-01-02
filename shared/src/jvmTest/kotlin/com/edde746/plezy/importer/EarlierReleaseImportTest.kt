@@ -13,13 +13,17 @@ import com.edde746.plezy.importer.EarlierReleaseFixtures.T
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.LibrarySort
 import com.edde746.plezy.model.LibrarySortDirection
+import com.edde746.plezy.net.NetworkState
 import com.edde746.plezy.profiles.LocalProfile
 import com.edde746.plezy.profiles.ProfileConnection
 import com.edde746.plezy.profiles.ProfileConnectionRegistry
 import com.edde746.plezy.profiles.ProfileIdentity
 import com.edde746.plezy.profiles.computePinHash
 import com.edde746.plezy.profiles.get
+import com.edde746.plezy.profiles.profileUserScope
 import com.edde746.plezy.secrets.MemorySecretStore
+import com.edde746.plezy.secrets.SecretStore
+import com.edde746.plezy.seerr.SeerrSessionStore
 import com.edde746.plezy.settings.AppSettings
 import com.edde746.plezy.settings.ProfileSettings
 import com.edde746.plezy.settings.ServerSettings
@@ -30,6 +34,15 @@ import com.edde746.plezy.trackers.FailingSecretStore
 import dev.edde746.trackers.TrackerService
 import dev.edde746.trackers.TrackerSession
 import com.edde746.plezy.trackers.TrackerTokenStore
+import kotlin.coroutines.CoroutineContext
+import kotlin.test.assertNotNull
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -39,6 +52,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
 import java.nio.file.Path
+import java.sql.DriverManager
 import kotlin.io.path.exists
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
@@ -307,6 +321,48 @@ class EarlierReleaseImportTest {
     }
 
     @Test
+    fun aShowsQueuedMarkBecomesItsDownloadedEpisodesAndStaysWholeWithoutAny() = runTest {
+        val install = desktopInstall("v25", "desktop-upgrade")
+        DriverManager.getConnection("jdbc:sqlite:${Path.of(install.baseDirectory, "plezy_downloads.db")}").use { db ->
+            db.createStatement().use { s ->
+                s.execute("DELETE FROM offline_watch_progress")
+                s.execute("DELETE FROM downloaded_media")
+                s.execute("DELETE FROM download_owners")
+                // Episodes 1 and 2 are downloaded, 3 isn't yet, 4 is another profile's, 5 nobody's.
+                for ((episode, status, owner) in listOf(Triple(1, 3, "local-aaa"), Triple(2, 3, "local-aaa"), Triple(3, 1, "local-aaa"), Triple(4, 3, "other"), Triple(5, 3, null))) {
+                    s.execute(
+                        "INSERT INTO downloaded_media(server_id, rating_key, global_key, type, parent_rating_key, grandparent_rating_key, status) " +
+                            "VALUES ('jf-machine', 'e$episode', 'jf-machine:e$episode', 'episode', 's1', 'show', $status)",
+                    )
+                    if (owner != null) s.execute("INSERT INTO download_owners(profile_id, global_key, created_at) VALUES ('$owner', 'jf-machine:e$episode', $T)")
+                }
+                // One from before profiles, refused before.
+                s.execute(
+                    "INSERT INTO offline_watch_progress(server_id, rating_key, global_key, action_type, created_at, updated_at, sync_attempts, last_error) " +
+                        "VALUES ('jf-machine', 's1', 'jf-machine:s1', 'watched', $T, $T, 2, 'HTTP 503')",
+                )
+                for ((at, mark) in listOf("show" to "unwatched", "gone" to "watched", "s1" to "watched", "e3" to "watched").withIndex()) {
+                    s.execute(
+                        "INSERT INTO offline_watch_progress(profile_id, server_id, client_scope_id, rating_key, global_key, action_type, created_at, updated_at) " +
+                            "VALUES ('local-aaa', 'jf-machine', 'jf-machine/user-1', '${mark.first}', 'jf-machine:${mark.first}', '${mark.second}', ${T + at}, ${T + at})",
+                    )
+                }
+            }
+        }
+        val data = data()
+
+        assertEquals(EarlierReleaseOutcome.IMPORTED, EarlierReleaseImport(data, secrets).run(install))
+
+        val (older, queued) = data.db.read { offlineWatchQueries.selectPending().executeAsList() }.sortedBy { it.id }.partition { it.profile_id == null }
+        assertEquals(listOf("e1", "e2", "e4", "e5").map { Triple(it, 2L, "HTTP 503") }, older.map { Triple(it.rating_key, it.sync_attempts, it.last_error) })
+        assertEquals(
+            listOf("e1" to "unwatched", "e2" to "unwatched", "gone" to "watched", "e1" to "watched", "e2" to "watched", "e3" to "watched"),
+            queued.map { it.rating_key to it.action_type },
+        )
+        assertEquals(setOf("local-aaa" to "jf-machine/user-1"), queued.map { it.profile_id to it.client_scope_id }.toSet())
+    }
+
+    @Test
     fun aDamagedDesktopStoreGivesUpItsCredentialsAlone() = runTest {
         val install = desktopInstall("v25", "desktop-damaged")
         val data = data()
@@ -353,6 +409,7 @@ class EarlierReleaseImportTest {
         assertNull(data.storedSetting("view_mode"))
         assertEquals(emptyList(), data.db.read { downloadedMediaQueries.selectAllMedia().executeAsList() })
         assertEquals(emptyList(), data.trackerAccounts.accounts("local-aaa"))
+        assertEquals(emptyMap(), secrets.entries, "a credential without its row could reach another sign-in")
 
         connections.remove("emby-machine/user-9")
         assertEquals(EarlierReleaseOutcome.IMPORTED, import.run(desktopInstall("v25", "desktop-upgrade")))
@@ -385,6 +442,128 @@ class EarlierReleaseImportTest {
         // A tracker account whose session wasn't stored isn't listed as connected.
         assertEquals(emptyList(), data.trackerAccounts.accounts("local-aaa"))
         assertEquals(emptyList(), data.trackerAccounts.accounts("plex-home-plex-acct-1-0123456789abcdef"))
+    }
+
+    @Test
+    fun credentialsTheSecretStoreRefusedAreStoredAtALaterStart() = runTest {
+        val install = desktopInstall("v25", "desktop-upgrade")
+        // The same import with a store that takes everything.
+        val whole = data()
+        EarlierReleaseImport(whole, secrets).run(install)
+        val refusing = FailingSecretStore().apply { failWrites = true }
+        val data = data()
+        EarlierReleaseImport(data, refusing).run(install)
+        // The Jellyfin account is signed in again before the next start; the Emby one is removed.
+        refusing.failWrites = false
+        val connections = ConnectionStore(data, refusing)
+        val jellyfin = assertNotNull(connections.get("jf-machine/user-1"))
+        connections.upsert(jellyfin.copy(config = JsonObject(jellyfin.config + ("accessToken" to JsonPrimitive("new-token")))))
+        connections.remove("emby-machine/user-9")
+        refusing.failWrites = true
+        val signedIn = refusing.memory.entries.keys.toSet()
+
+        // Still refused: nothing changes, and the next start asks again.
+        assertNull(EarlierReleaseImport(data, refusing).run(install))
+        assertEquals(signedIn, refusing.memory.entries.keys.toSet())
+        refusing.failWrites = false
+        assertNull(EarlierReleaseImport(data, refusing).run(install))
+
+        assertEquals("plex-account-token", connections.get("plex-acct-1")?.text("accountToken"))
+        assertEquals("new-token", connections.get("jf-machine/user-1")?.text("accessToken"))
+        assertTrue(refusing.memory.entries.keys.none { "emby-machine" in it }, "a removed account gets no token")
+        for (scope in listOf("local-aaa", "plex-home-plex-acct-1-0123456789abcdef").map(::profileUserScope)) {
+            assertEquals(
+                whole.trackerAccounts.accounts(scope).map { it.service to it.username },
+                data.trackerAccounts.accounts(scope).map { it.service to it.username },
+            )
+        }
+        assertEquals(emptyList(), data.deviceSettings.value(EarlierReleaseImport.MARKER)?.refused)
+    }
+
+    @Test
+    fun anImportCancelledAsItsRowsAreCommittedKeepsItsCredentials() = runTest {
+        lateinit var running: Job
+        // Cancels the import with the first database block after the credentials: the one that commits the rows.
+        val scheduled = StandardTestDispatcher(testScheduler)
+        val database = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) = scheduled.dispatch(context) {
+                block.run()
+                if (secrets.entries.isNotEmpty()) running.cancel()
+            }
+        }
+        val data = testData(clock, dispatcher = database).also { opened += it }
+        running = launch(start = CoroutineStart.LAZY) { EarlierReleaseImport(data, secrets).run(desktopInstall("v25", "desktop-upgrade")) }
+        running.join()
+
+        assertTrue(running.isCancelled)
+        assertEquals(EarlierReleaseOutcome.IMPORTED, EarlierReleaseImport(data, secrets).outcome())
+        assertEquals("plex-account-token", ConnectionStore(data, secrets).get("plex-acct-1")?.text("accountToken"))
+    }
+
+    @Test
+    fun aLegacyAccountsRefusedTokenReachesTheAccountTheImportMadeOnlineOrOffline() = runTest {
+        // The damaged store holds a legacy token and no client identifier: the import makes one up.
+        val plexTv: PlexUserLookup = { _, _ -> Json.parseToJsonElement("""{"uuid":"uuid-1","username":"edde"}""").jsonObject }
+        for ((atImport, atRetry) in listOf(null to null, null to plexTv, plexTv to null)) {
+            val install = desktopInstall("v25", "desktop-damaged")
+            val refusing = FailingSecretStore().apply { failWrites = true }
+            val data = data()
+            EarlierReleaseImport(data, refusing).run(install, atImport)
+            val connections = ConnectionStore(data, refusing)
+            val account = connections.list().single { it.id !in setOf("plex-acct-1", "jf-machine/user-1", "emby-machine/user-9", "jf-lost/user-2") }
+
+            // Named only once it has its token.
+            EarlierReleaseImport(data, refusing).nameImportedPlexAccount(connections, MutableStateFlow(NetworkState.ONLINE), plexTv)
+            refusing.failWrites = false
+            EarlierReleaseImport(data, refusing).run(install, atRetry)
+            EarlierReleaseImport(data, refusing).nameImportedPlexAccount(connections, MutableStateFlow(NetworkState.ONLINE), plexTv)
+
+            val restored = assertNotNull(connections.get(account.id))
+            assertEquals("legacy-plex-token", restored.text("accountToken"))
+            assertEquals("edde", restored.text("accountLabel"))
+            assertEquals(4 + 1, connections.list().size)
+        }
+    }
+
+    @Test
+    fun aRefusedSessionTheUserSettledOtherwiseStaysAway() = runTest {
+        val install = desktopInstall("v25", "desktop-upgrade")
+        val whole = data()
+        EarlierReleaseImport(whole, secrets).run(install)
+        val trackers = whole.trackerAccounts.connections()
+        val seerr = secrets.entries.keys.filter { it.startsWith("seerr_session.") }
+        assertTrue(trackers.isNotEmpty() && seerr.isNotEmpty())
+        val settle: List<suspend (LocalData, SecretStore) -> Unit> = listOf(
+            // Connected and disconnected again.
+            { data, store ->
+                for ((scope, service) in trackers) {
+                    data.trackerAccounts.connect(scope, service, "new", 5)
+                    data.trackerAccounts.disconnect(scope, service)
+                }
+                val sessions = SeerrSessionStore(store) { key -> data.db.write { retireRefused { it == key } } }
+                for (key in seerr) sessions.clearScope(key.removePrefix("seerr_session."))
+            },
+            // Its profile removed.
+            { data, store ->
+                data.trackerAccounts.forgetScopes(trackers.map { it.first }.toSet())
+                val sessions = SeerrSessionStore(store) { key -> data.db.write { retireRefused { it == key } } }
+                for (key in seerr) sessions.clearScope(key.removePrefix("seerr_session."))
+            },
+            // Logged out of everything.
+            { data, _ -> data.trackerAccounts.clear() },
+        )
+        for (change in settle) {
+            val refusing = FailingSecretStore().apply { failWrites = true }
+            val data = data()
+            EarlierReleaseImport(data, refusing).run(install)
+            change(data, refusing)
+            refusing.failWrites = false
+
+            EarlierReleaseImport(data, refusing).run(install)
+
+            assertEquals(emptySet(), data.trackerAccounts.connections())
+            assertEquals(emptyList(), refusing.memory.entries.keys.filter { it.startsWith("seerr_session.") || it.startsWith("tracker.") })
+        }
     }
 
     @Test

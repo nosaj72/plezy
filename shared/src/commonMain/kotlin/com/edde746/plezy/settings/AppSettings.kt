@@ -270,7 +270,7 @@ object AppSettings {
     /** A source already under the quality cap plays directly instead of transcoding (Plex). */
     val directPlayCoveredQuality = bool("direct_play_covered_quality", true, R_E)
 
-    /** Video codec ids (`av1`, `hevc`) this machine refuses: the server transcodes them (desktop and Android). */
+    /** Video codec ids (`av1`, `hevc`, `vc1`) this machine refuses: the server transcodes them (desktop and Android). */
     val refusedVideoCodecs = setting("refused_video_codecs", emptyList(), stringList, R)
     val autoPlayNextEpisode = bool("auto_play_next_episode", true, R_E)
 
@@ -330,7 +330,9 @@ object AppSettings {
     val defaultVideoZoom = double("default_video_zoom", 1.0, R_E, VIDEO_ZOOM_RANGE, clamp = true)
     val playbackSpeedScope = setting("playback_speed_scope", PlayerSettingScope.GLOBAL, PlayerSettingScope.serializer(), R_E)
     val shaderPresetScope = setting("shader_preset_scope", PlayerSettingScope.GLOBAL, PlayerSettingScope.serializer(), R_E)
-    val boxFitScope = setting("box_fit_scope", PlayerSettingScope.GLOBAL, PlayerSettingScope.serializer(), R_E)
+
+    /** Per title: a fill that suits one film crops the next, whose picture has another shape. */
+    val boxFitScope = setting("box_fit_scope", PlayerSettingScope.TITLE, PlayerSettingScope.serializer(), R_E)
 
     /** Zoom was the session's only before it could be kept, hence [PlayerSettingScope.OFF]. */
     val videoZoomScope = setting("video_zoom_scope", PlayerSettingScope.OFF, PlayerSettingScope.serializer(), R_E)

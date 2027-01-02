@@ -52,7 +52,6 @@ import dev.edde746.mpv.engine.PlayerEngine
 import dev.edde746.mpv.engine.ShaderFile
 import dev.edde746.mpv.engine.ShaderFiles
 import dev.edde746.mpv.engine.ShaderPreset
-import dev.edde746.mpv.engine.SkipKind
 import dev.edde746.mpv.engine.SkipSegment
 import dev.edde746.mpv.engine.SkipSegments
 import dev.edde746.mpv.engine.Track
@@ -97,9 +96,11 @@ import kotlin.time.TimeSource
  *
  * - The controls hide by themselves as [PlayerChrome] has it: 5 s after the last input on a touch screen and with a
  *   remote driving the player ([PlayerChoices.playerNavigation], on for TV and in Force TV mode), 3 s with a mouse;
- *   while paused too, but with a remote. Picture in picture, a menu or the content strip, a scrub, a pointer pressed
+ *   while paused they stay as they are. Picture in picture, a menu or the content strip, a scrub, a pointer pressed
  *   on them, a failure, loading (no first frame) and an assistive technology that moves through them one at a time
- *   ([onAssistiveTechnologyChanged]) keep them up; the end of the file shows them.
+ *   ([onAssistiveTechnologyChanged]) keep them up; the end of the file shows them, and so does a pause that isn't the
+ *   viewer's. The viewer's own play or pause with them hidden leaves them hidden and flashes its symbol
+ *   ([PlayerUiState.transportFlash]).
  * - Keys ([onKey]): Back, Escape and Backspace act as they come up; a remote's left and right seek with the controls
  *   down and on a focused timeline, accelerating while held, one seek per press or hold ([SeekBurst]), up and down
  *   bring the controls up; Select presses the skip button while the controls are down, else shows them and toggles
@@ -129,11 +130,10 @@ import kotlin.time.TimeSource
  *   leaves the player, and the lock lasts through the next episodes until the player closes.
  * - Up next ([UpNextPrompt]) comes up where the video's credits start (from its chapters, [SkipSegments]) and otherwise
  *   the profile's countdown ([NextEpisode.countdownSeconds]) before the end, as one button with the next episode's code
- *   and name; with the session's [NextEpisode.autoplay] on it counts down played time and then plays the next episode,
- *   and it only offers it otherwise. Credits that don't skip on their own play out: from their start the button is
- *   plain, and the countdown runs over the video's last seconds.
- * - An episode of a series has previous and next episode buttons ([PlayerUiState.episodes]), both always there, each
- *   disabled without an episode that way; in a room only the host changes the episode.
+ *   and name; with the session's [NextEpisode.autoplay] on it counts the countdown's last seconds before the end down
+ *   and the end plays the next episode, and it only offers it otherwise.
+ * - An episode of a series has previous and next episode buttons ([PlayerUiState.episodes]), both there while there is
+ *   an episode either way, each disabled without one that way; in a room only the host changes the episode.
  * - Intros, recaps and credits from the chapters get a skip button ([SkipPrompt]) as the profile has them
  *   ([SessionInfo.skipping]): shown for a few seconds as they start and with the controls, or counting down to an
  *   automatic skip, at most once per segment and playback. The skip seeks exactly to the segment's end. Credits to the
@@ -154,7 +154,8 @@ import kotlin.time.TimeSource
  * - The options ([PlayerUiState.options]): the picture's fit and zoom ([VideoLayout]; a pinch zooms on touch screens,
  *   and a picture-in-picture window always shows the whole picture,
  *   [onPictureInPictureChanged]), the shaders ([ShaderPreset], where the platform has [shaderFiles]), the sleep timer
- *   ([SleepTimer]), auto-play of the next episode, the audio output, loudness normalization and the audio channels.
+ *   ([SleepTimer]), auto-play of the next episode, the audio output, loudness normalization, the audio channels and the
+ *   center channel's boost.
  *   The fit, the zoom and the shader preset are the title's ([PlayerPreferences.picture]: kept per library or title as
  *   their scopes say), applied as a title opens where they differ from the previous title's, so a change kept nowhere
  *   lasts into the next episode; a fit picked, a zoom stepped or pinched and a preset picked or toggled on are kept
@@ -175,7 +176,7 @@ import kotlin.time.TimeSource
  * on the scope's dispatcher and measure time with the time source, so tests drive them with virtual time. Call
  * everything on the main thread.
  */
-class PlayerStore(
+class PlayerStore internal constructor(
     private val engine: PlayerEngine,
     private val session: PlayerSession,
     private val host: PlayerHost,
@@ -195,6 +196,10 @@ class PlayerStore(
     fullscreen: Boolean = false,
     /** That fullscreen is the player's: the playback this one replaced (the next episode) owned it. */
     ownsFullscreen: Boolean = false,
+    /** The sleep timer the last playback left on ([sleepSetting]): it starts again with this one. */
+    sleepSetting: SleepSetting? = null,
+    /** The next speed the engine gets is a room's correction (`PlatformPlayback.onSpeedCorrection`). */
+    private val onSpeedCorrection: () -> Unit = {},
 ) {
     private val scope = parentScope.childScope()
     private val keymap = Keymap.forProfile(config.profile)
@@ -219,6 +224,8 @@ class PlayerStore(
     private var chromeWasVisible = config.profile != InputProfile.TV
     /** An assistive technology that moves through the controls one at a time runs ([onAssistiveTechnologyChanged]). */
     private var assistiveTechnology = false
+    /** A panel of the platform's own shows over the player ([onPanelChanged]). */
+    private var panelOver = false
     /** The least time the controls stay before hiding by themselves ([onControlsTimeoutChanged]). */
     private var controlsTimeout = Duration.ZERO
     private var menu: PlayerMenu? = null
@@ -237,6 +244,7 @@ class PlayerStore(
     private var searchMessage: String? = null
     /** The result downloading: one at a time. */
     private var downloadingSubtitle: String? = null
+    private var downloadJob: Job? = null
     /** The search running: a newer one cancels it, so its answer never replaces the session's later results. */
     private var searchJob: Job? = null
     private var searchDebounce: Job? = null
@@ -262,6 +270,8 @@ class PlayerStore(
     private var controlsHeight = 0.0
     private var subtitleLift = 0.0
 
+    /** The video played to its end under the scrub under way, where mpv paused it; no pause of the viewer's since. */
+    private var endedInScrub = false
     // The video seeks along a drag ([Scrubber]) as it would with a release there, but tells nothing: no progress report,
     // no room; the release's seek does.
     private val scrubber = Scrubber(scope, seek = { engine.seek(it, exact = true) }, commit = ::onScrubCommitted)
@@ -291,8 +301,19 @@ class PlayerStore(
     private var wasEnded = false
     /** The loaded file was paused when [syncChrome] last ran. */
     private var wasPaused = false
+    /**
+     * The viewer paused with the controls hidden, and the pause hasn't landed yet (the file still opens, the room
+     * hasn't answered): it leaves them hidden. Another's pause, a play, another file or a room lost meanwhile ends it.
+     */
+    private var hiddenPause = false
     /** The subtitle track the subtitle shortcut hid ([toggleSubtitles]), while hidden. */
     private var hiddenSubtitle: Long? = null
+
+    /** The item loads anew with its subtitles hidden: the one its new file shows is hidden too. */
+    private var hideNextSubtitle = false
+
+    /** The item the prompts and the hidden subtitles are of ([startItem]). */
+    private var startedItem: String? = null
     /** The keys' settings ([PlayerChoices]). */
     private var seekSeconds = 10.0
     private var longSeekSeconds = 30.0
@@ -352,6 +373,8 @@ class PlayerStore(
     private var savedShader = ShaderPreset.Off.id
     private var customShaders = emptyList<CustomShader>()
     private var shader: ShaderPreset = ShaderPreset.Off
+    /** What the viewer changed since the title opened: its stored options, read then, leave these ([followPicture]). */
+    private val picked = mutableSetOf<PictureOption>()
     /** The files the engine was last given, and the job resolving their paths. */
     private var appliedShaderFiles = emptyList<ShaderFile>()
     private var shaderJob: Job? = null
@@ -430,7 +453,7 @@ class PlayerStore(
     private var advancedInPictureInPicture: Long? = null
     private val skip = SkipPrompt(scope, timeSource, onTimer = { update {} }, onTick = ::onSkipTick)
 
-    /** Rebuilds the timeline every [LIVE_TICK] while a live window shows ([rewindWindow]): the edge moves on. */
+    /** Publishes the position every [LIVE_TICK] while a live window shows ([rewindWindow]): the edge moves on. */
     private var liveTick: Job? = null
 
     /** The seek badge ([registerSkipBadge]): showing, its direction and the seconds summed, its restarts so far. */
@@ -489,8 +512,15 @@ class PlayerStore(
     private val audioItems = Memo<TrackKey, List<TrackItem>> { TrackLabels.items(it.tracks, TrackKind.AUDIO, it.selected, it.second, it.locale) }
     private val subtitleItems = Memo<TrackKey, List<TrackItem>> { TrackLabels.items(it.tracks, TrackKind.SUBTITLE, it.selected, it.second, it.locale) }
     private val customSpeed = Memo<Pair<Double, String>, SpeedControl> { PlayerStates.customSpeed(it.first) }
+    private val subtitleDelayState = Memo<Pair<Double, String>, DelayState> { PlayerStates.delay(TrackKind.SUBTITLE, it.first, config) }
+    private val audioDelayState = Memo<Pair<Double, String>, DelayState> { PlayerStates.delay(TrackKind.AUDIO, it.first, config) }
+    private val volumeState = Memo<VolumeKey, VolumeState> { PlayerStates.volume(it.volume, it.muted, it.maxPercent) }
+    private val videoFit = Memo<Pair<VideoFit, String>, PlayerOption> { PlayerOptions.videoFit(it.first) }
+    private val infoLists = Memo<Pair<SessionInfo, String>, InfoLists> { InfoLists(it.first) }
     private val chapterMarks = Memo<Pair<List<Chapter>, Double>, List<Float>> { PlayerStates.chapterMarks(it.first, it.second) }
     private val skipSegments = Memo<Pair<List<Chapter>, Double>, List<SkipSegment>> { session.chapterSegments(engineState) }
+    private val finishText = Memo<MinuteKey, FinishClock> { clockTime(it).let { time -> FinishClock(time, T.videoControls.endsAt(time)) } }
+    private val airedText = Memo<MinuteKey, String>(::clockTime)
     private val options = Memo<PlayerOptions.Values, List<PlayerOption>> { PlayerOptions.build(it) }
     private val audioOptions = Memo<PlayerOptions.AudioValues, List<PlayerOption>> { PlayerOptions.audio(it) }
 
@@ -500,6 +530,8 @@ class PlayerStore(
         SubtitleSearch.languages(code, locale) { PlayerCommand.SearchSubtitles(it, title, now = true) }
     }
 
+    /** What [state] was last built with of [passing]. */
+    private var shownPassing: Passing? = null
     private val mutableState = MutableStateFlow(buildState())
     val state: StateFlow<PlayerUiState> = mutableState.asStateFlow()
 
@@ -507,9 +539,16 @@ class PlayerStore(
 
     /**
      * The timeline as the controls draw it, a scrub's preview included: a new value each time the engine reports the
-     * position or the cache moved, several times a second while the video plays, where [state] stays as it is.
+     * position or the cache moved, several times a second while the video plays, where [state] stays as it is. While
+     * the controls are hidden and nothing collects it, those reports leave it as it was; the controls come up with it
+     * built anew. [playhead] has the position at any time.
      */
     val timeline: StateFlow<TimelineState> = mutableTimeline.asStateFlow()
+
+    private val mutablePlayhead = MutableStateFlow(buildPlayhead())
+
+    /** Where the playback is, controls or not: what isn't drawn (the OS's controls, a cast sender) goes by it. */
+    val playhead: StateFlow<Playhead> = mutablePlayhead.asStateFlow()
 
     private val mutableUserPauses = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -519,7 +558,11 @@ class PlayerStore(
      */
     internal val userPauses: SharedFlow<Unit> = mutableUserPauses.asSharedFlow()
 
+    /** What the sleep timer is set for, null while it is off or once it stopped the playback. */
+    internal val sleepSetting: SleepSetting? get() = sleep.setting
+
     init {
+        sleepSetting?.let { if (it.minutes != null) sleep.set(it.minutes) else sleep.setAtEndOfVideo() }
         scope.launch { session.engineState.collect(::onEngineState) }
         scope.launch { session.info.collect(::onSessionInfo) }
         scope.launch { preferences.choices.collect(::onChoices) }
@@ -529,7 +572,7 @@ class PlayerStore(
         scope.launch {
             while (true) {
                 delay((MINUTE_MILLIS - clock.now().toEpochMilliseconds() % MINUTE_MILLIS).milliseconds)
-                mutableTimeline.value = buildTimeline()
+                publishTimeline()
             }
         }
     }
@@ -787,7 +830,7 @@ class PlayerStore(
                 mutablePictureInPicture.value = active
                 // Picture in picture shows no bars: ambient lighting waits outside it.
                 watchLiveUnasked()
-                if (active) ambientLighting?.enterPictureInPicture() else if (ambientLighting?.exitPictureInPicture() == true) onAmbientLightingOn()
+                ambientLighting?.onPictureInPicture(active)
             }
         }
     }
@@ -820,12 +863,16 @@ class PlayerStore(
     /**
      * The app went to the background where video pauses there ([PlayerLifecycle]): a video that plays pauses here
      * alone (a room this device is in stops waiting for it rather than pausing for everyone), and up next's countdown
-     * holds until [resumeAfterBackground]: nobody is there to answer it. A video still opening opens paused. True when it
-     * played, or was about to.
+     * holds until [resumeAfterBackground]: nobody is there to answer it. A video still opening opens paused, and a scan
+     * ends where it reached. True when it played, scanned or was about to play.
      */
     internal fun pauseForBackground(): Boolean {
         if (released) return false
         update { backgrounded = true }
+        if (scan.active) {
+            endScan(play = false)
+            return true
+        }
         val plays = engineState.loaded && !engineState.eof && !paused.resolve(engineState.paused)
         if (!plays && !session.opensPlaying()) return false
         setPaused(true)
@@ -857,7 +904,7 @@ class PlayerStore(
      */
     internal fun onPlaybackAllowedChanged() {
         if (released) return
-        update {}
+        update { if (!host.playbackAllowed) endHiddenTransport() }
         if (!host.playbackAllowed && watch?.routesControls != true) setPaused(true)
     }
 
@@ -869,6 +916,14 @@ class PlayerStore(
      */
     fun onAssistiveTechnologyChanged(running: Boolean) {
         if (running != assistiveTechnology) update { assistiveTechnology = running }
+    }
+
+    /**
+     * A panel of the platform's own over the player (Apple TV's cast picker) opened or closed: the controls stay up
+     * under it, so the button that opened it is there to take focus back as it closes.
+     */
+    fun onPanelChanged(shown: Boolean) {
+        if (shown != panelOver) update { panelOver = shown }
     }
 
     /**
@@ -1121,6 +1176,22 @@ class PlayerStore(
         update { registerSkipBadge(forward, abs(moved)) }
     }
 
+    /**
+     * A held Left or Right's repeat that reached the window late ([forward]: Right), which the window keeps from the
+     * screen (it would move focus on after the key is let go): one more step of the seek that key is holding, if one is
+     * under way that way with the controls still down or on the focused timeline, as the repeat would have been on
+     * time; else nothing. True when it stepped.
+     */
+    fun lateSeekStep(forward: Boolean): Boolean {
+        if (released || scan.active || burst.stepping != forward) return false
+        when {
+            !controlsVisible() -> hiddenSeek(forward, repeat = true)
+            timelineFocused -> timelineSeek(forward, repeat = true)
+            else -> return false
+        }
+        return true
+    }
+
     /** A direction key on the focused timeline: a step of the burst, which the timeline shows. */
     private fun timelineSeek(forward: Boolean, repeat: Boolean) {
         if (!canControl()) return refuse()
@@ -1128,15 +1199,15 @@ class PlayerStore(
         update { burst.step(forward, repeat, seekSeconds, displayPosition(), seekDuration(), live = rewindWindow() != null) }
     }
 
-    /** A seek shortcut: [seconds] onto the burst, the badge showing what it moved. */
-    private fun keySeek(seconds: Double) {
+    /** A seek shortcut: [seconds] onto the burst, which seeks [wait] after the last, the badge showing what it moved. */
+    private fun keySeek(seconds: Double, wait: Duration = SeekBurst.DEBOUNCE) {
         if (!keySeekable()) return
         val step = if (rewindWindow() != null) {
             (abs(seconds).roundToLong().toDouble()).coerceIn(SeekBurst.MIN_LIVE_STEP_SECONDS, SeekBurst.MAX_LIVE_STEP_SECONDS)
         } else {
             abs(seconds)
         }
-        val moved = burst.seekBy(if (seconds < 0) -step else step, displayPosition(), seekDuration())
+        val moved = burst.seekBy(if (seconds < 0) -step else step, displayPosition(), seekDuration(), wait)
         update { registerSkipBadge(seconds >= 0, abs(moved)) }
     }
 
@@ -1222,6 +1293,7 @@ class PlayerStore(
         if (target != zoom) {
             update {
                 ambientLighting?.suspend()
+                picked += PictureOption.ZOOM
                 zoom = target
             }
         }
@@ -1262,9 +1334,9 @@ class PlayerStore(
             return
         }
         if (info.live && command.seeks && (rewindWindow() == null || !command.seeksLive)) return
-        // Play/Pause during a scan plays on from where it reached (Pause holds it there), and during a scrub from the
-        // preview, as Apple TV's player does.
-        if (scan.active && !system && (command == PlayerCommand.TogglePause || command == PlayerCommand.Play || command == PlayerCommand.Pause)) {
+        // Play/Pause during a scan plays on from where it reached (Pause, the system's too, holds it there), and during
+        // a scrub from the preview, as Apple TV's player does.
+        if (scan.active && (command == PlayerCommand.TogglePause || command == PlayerCommand.Play || command == PlayerCommand.Pause)) {
             return endScan(play = command != PlayerCommand.Pause)
         }
         if (scrubber.active && !system && (command == PlayerCommand.TogglePause || command == PlayerCommand.Play)) {
@@ -1276,11 +1348,15 @@ class PlayerStore(
             setPaused(true)
             return
         }
+        if (host.profileHeld && command != PlayerCommand.Pause && command != PlayerCommand.SystemPause) return
+        // Over the error there is nothing to unpause: the viewer's play is its Retry. A room says itself what plays.
+        val viewerPlays = !system && (command == PlayerCommand.Play || command == PlayerCommand.TogglePause)
+        if (info.failure != null && viewerPlays && watch?.routesControls != true) return execute(PlayerCommand.Retry)
         val wasPaused = engineState.eof || paused.resolve(engineState.paused)
         val pausing = command == PlayerCommand.Pause || command == PlayerCommand.TogglePause && !wasPaused
         if (pausing && !system) mutableUserPauses.tryEmit(Unit)
         val resuming = command == PlayerCommand.Play || command == PlayerCommand.TogglePause && wasPaused
-        if (!system && (pausing || resuming)) onUserTransport(play = resuming)
+        if (system) endHiddenTransport() else if (pausing || resuming) onUserTransport(play = resuming)
         // A stop on this device for one who doesn't control the room's playback is this device's alone, and so is the
         // Play that ends it.
         val stopped = watch?.takeIf { it.stoppedHere }
@@ -1302,21 +1378,21 @@ class PlayerStore(
             }
         }
         when (command) {
-            PlayerCommand.TogglePause -> if (engineState.eof || paused.resolve(engineState.paused)) playOrStartOver() else setPaused(true)
+            PlayerCommand.TogglePause -> if (engineState.eof || paused.resolve(engineState.paused)) playOrStartOver() else setPaused(true, viewers = true)
             PlayerCommand.Play -> playOrStartOver()
-            PlayerCommand.Pause -> setPaused(true)
+            PlayerCommand.Pause -> setPaused(true, viewers = !system)
             // Whoever controls the room's playback, or anyone outside a room: the system's pause is Pause, its resume
             // Play.
             PlayerCommand.SystemPause -> execute(PlayerCommand.Pause, system = true)
             PlayerCommand.SystemResume -> if (!stopsHereAlone()) execute(PlayerCommand.Play, system = true)
             is PlayerCommand.SeekBy -> seekBy(command.seconds, badge = fromInput || !controlsVisible())
-            is PlayerCommand.Skip -> keySeek(if (command.forward) seekSeconds else -seekSeconds)
+            is PlayerCommand.Skip -> keySeek(if (command.forward) seekSeconds else -seekSeconds, SeekBurst.SYSTEM_DEBOUNCE)
             is PlayerCommand.SeekTo -> seekFromControls(command.seconds)
             is PlayerCommand.SeekToFraction ->
                 if (seekDuration() > 0) seekFromControls(command.fraction.coerceIn(0.0, 1.0) * seekDuration())
             is PlayerCommand.ScrubTo -> scrubTo(command.fraction)
             PlayerCommand.CommitScrub -> commitScrub()
-            PlayerCommand.CancelScrub -> update { scrubber.cancel() }
+            PlayerCommand.CancelScrub -> cancelScrub()
             is PlayerCommand.Scan -> scanBy(command.forward)
             PlayerCommand.EndScan -> endScan(play = true)
             is PlayerCommand.HoverTimeline -> update {
@@ -1377,6 +1453,7 @@ class PlayerStore(
             PlayerCommand.Retry -> if (info.failure != null) update { session.retry() }
             is PlayerCommand.SetVideoFit -> update {
                 ambientLighting?.suspend()
+                picked += PictureOption.FIT
                 fit = command.fit
                 preferences.setVideoFit(info.item, command.fit)
                 closePage(PlayerMenu.VIDEO_FIT)
@@ -1386,6 +1463,7 @@ class PlayerStore(
             PlayerCommand.ZoomOut -> setZoom(zoom - PlayerZoom.STEP)
             PlayerCommand.ResetZoom -> setZoom(1.0)
             is PlayerCommand.SetShaderPreset -> if (shaderFiles != null) update {
+                picked += PictureOption.SHADER
                 shader = runnable(ShaderPreset.of(command.id, customShaders))
                 if (shader != ShaderPreset.Off) ambientLighting?.offForShader()
                 savedShader = shader.id
@@ -1393,6 +1471,7 @@ class PlayerStore(
                 closePage(PlayerMenu.SHADERS)
             }
             PlayerCommand.ToggleShaders -> if (shaderFiles != null) update {
+                picked += PictureOption.SHADER
                 shader = ShaderPreset.toggled(shader, runnable(ShaderPreset.of(savedShader, customShaders)), ShaderPreset.available(shaderFiles.renderer, customShaders))
                 if (shader != ShaderPreset.Off) {
                     savedShader = shader.id
@@ -1406,7 +1485,12 @@ class PlayerStore(
             is PlayerCommand.ImportShader -> if (shaderFiles != null && importsCustomShaders()) importShader(shaderFiles, command.fileName, command.source)
             PlayerCommand.ShaderImportFailed -> if (shaderFiles != null && importsCustomShaders()) update { showOsd(T.player.options.shader.importFailed) }
             is PlayerCommand.DeleteShader -> if (shaderFiles != null) deleteShader(shaderFiles, command.id)
-            PlayerCommand.ToggleAmbientLighting -> ambientLighting?.let { ambient -> update { if (ambient.toggle()) onAmbientLightingOn() } }
+            PlayerCommand.ToggleAmbientLighting -> ambientLighting?.let { ambient ->
+                update {
+                    ambient.toggle()
+                    keepAmbientLightingAlone()
+                }
+            }
             // Set, the timer says so in a message, as the sheet's pick did ("Sleep timer set for 30 minutes").
             is PlayerCommand.SetSleepTimer -> update {
                 sleep.set(command.minutes)
@@ -1436,6 +1520,11 @@ class PlayerStore(
                 channels = command.channels
                 preferences.setAudioChannels(command.channels)
                 closePage(PlayerMenu.AUDIO_CHANNELS)
+            }
+            is PlayerCommand.SetCenterBoost -> update {
+                downmix = downmix.copy(centerBoostDb = command.db)
+                preferences.setCenterBoost(command.db)
+                closePage(PlayerMenu.CENTER_BOOST)
             }
             is PlayerCommand.SetAudioDevice -> update {
                 audioDevice.request(command.name)
@@ -1494,6 +1583,7 @@ class PlayerStore(
                 closePage(PlayerMenu.VERSIONS)
             }
             is PlayerCommand.SelectSourceTrack -> update {
+                if (command.kind == TrackKind.SUBTITLE) forgetHiddenSubtitle()
                 session.selectSourceTrack(command.kind, command.id)
                 if (menu == PlayerMenu.TRACKS || menu == PlayerMenu.AUDIO || menu == PlayerMenu.SUBTITLES) menu = null
             }
@@ -1525,6 +1615,19 @@ class PlayerStore(
             is PlayerCommand.DownloadSubtitle -> if (info.subtitleSearch) downloadSubtitle(command.key)
             PlayerCommand.ExtendSleepTimer -> update { sleep.extend() }
         }
+    }
+
+    /** Another item: its own search under the open sheet, and nothing left of the last one's under a closed one. */
+    private fun resetSubtitleSearch() {
+        downloadJob?.cancel()
+        downloadingSubtitle = null
+        if (menu == PlayerMenu.SUBTITLE_SEARCH && info.subtitleSearch) return openSubtitleSearch()
+        searchDebounce?.cancel()
+        searchJob?.cancel()
+        searchTitle = null
+        searchHits = emptyList()
+        searchMessage = null
+        searching = false
     }
 
     /** The search sheet opened: it searches at once, for the video's title, in the language kept or the viewer's own. */
@@ -1593,7 +1696,7 @@ class PlayerStore(
     private fun downloadSubtitle(key: String) = update {
         if (downloadingSubtitle != null) return@update
         downloadingSubtitle = key
-        scope.launch {
+        downloadJob = scope.launch {
             val outcome = try {
                 session.downloadSubtitle(key)
             } catch (e: CancellationException) {
@@ -1612,6 +1715,7 @@ class PlayerStore(
                 }
                 searchMessage = text
                 if (outcome == SubtitleDownloadOutcome.APPLIED) {
+                    forgetHiddenSubtitle()
                     closePage(PlayerMenu.SUBTITLE_SEARCH)
                     showOsd(text, OsdIcon.SUBTITLES)
                 }
@@ -1653,15 +1757,17 @@ class PlayerStore(
             results = searchHits.map { SubtitleResult(it.key, it.label, it.detail, PlayerCommand.DownloadSubtitle(it.key)) },
             downloading = downloadingSubtitle,
             message = searchMessage,
+            item = info.item?.globalKey,
         )
     }
 
     /**
-     * A play or pause the viewer gave, accepted: while the controls are hidden its glyph flashes in the middle
-     * ([PlayerUiState.transportFlash]); a play from a pause first seeks back the profile's rewind on resume
+     * A play or pause the viewer gave, accepted: while the controls are hidden they stay hidden and its glyph flashes in
+     * the middle ([PlayerUiState.transportFlash]); a play from a pause first seeks back the profile's rewind on resume
      * ([SessionInfo.rewindOnResumeSeconds]), never live, at the end or in a room the room's player plays.
      */
     private fun onUserTransport(play: Boolean) = update {
+        hiddenPause = !play && !controlsVisible()
         if (!controlsVisible()) {
             flashSerial += 1
             transportFlash = TransportFlash(paused = !play, serial = flashSerial)
@@ -1781,6 +1887,8 @@ class PlayerStore(
      * without seeking.
      */
     private fun onWatchUi(ui: PlayerWatchUi?) {
+        // The room's answer to a pause may never come.
+        if (ui?.canControl != true || ui.reconnecting != watchUi?.reconnecting) endHiddenTransport()
         watchUi = ui
         // The room went (left, ended, kicked): its session sheet goes with it.
         if (ui == null && menu == PlayerMenu.WATCH_TOGETHER) menu = null
@@ -1813,7 +1921,7 @@ class PlayerStore(
         val touch = config.profile == InputProfile.TOUCH
         when {
             lock != null -> host.close()
-            scrubber.active -> update { scrubber.cancel() }
+            scrubber.active -> cancelScrub()
             scan.active -> endScan(play = true)
             menu == PlayerMenu.WATCH_TOGETHER && watchFromOptions -> update { menu = PlayerMenu.OPTIONS }
             menu?.back != null -> update { menu = menu?.back }
@@ -1834,11 +1942,17 @@ class PlayerStore(
         if (menu == page) menu = null
     }
 
-    private fun setPaused(paused: Boolean) = update {
+    /** [viewers]: a pause the viewer gave, or the room's answer to it. */
+    private fun setPaused(paused: Boolean, viewers: Boolean = false) = update {
         this.paused.request(paused)
         engine.setPaused(paused)
+        if (paused) endedInScrub = false else hiddenPause = false
+        if (paused && !viewers) endHiddenTransport()
         // Paused while the sleep timer asks: that is the answer, and the timer is done.
-        if (paused && sleep.asking != null) sleep.cancel()
+        if (paused && sleep.asking != null) {
+            sleep.cancel()
+            stopAtItemEnd()
+        }
     }
 
     /**
@@ -1868,10 +1982,11 @@ class PlayerStore(
     }
 
     /**
-     * Ambient lighting came on: it draws the whole picture letterboxed, with no shader before it, so the shader goes
-     * off and the picture back to Fit at its own size, both for this player only.
+     * While ambient lighting is on it draws the whole picture letterboxed, with no shader before it, so the shader goes
+     * off and the picture back to Fit at its own size, both for this player only and whatever is stored for the title.
      */
-    private fun onAmbientLightingOn() {
+    private fun keepAmbientLightingAlone() {
+        if (ambientLighting?.enabled != true) return
         shader = ShaderPreset.Off
         fit = VideoFit.CONTAIN
         zoom = 1.0
@@ -1916,6 +2031,7 @@ class PlayerStore(
     /** The zoom, kept for the title, shows as a message when no menu shows it (keys; a pinch shows it once it ends). */
     private fun setZoom(target: Double) = update {
         ambientLighting?.suspend()
+        picked += PictureOption.ZOOM
         zoom = VideoLayout.normalizeZoom(target)
         preferences.setVideoZoom(info.item, zoom)
         if (menu == null) showOsd(T.player.osd.zoom(PlayerOptions.zoomLabel(zoom)), OsdIcon.ZOOM)
@@ -1946,6 +2062,7 @@ class PlayerStore(
             val custom = CustomShader("custom_$stored", name.dropLast(extension.length), stored)
             update {
                 customShaders = customShaders + custom
+                picked += PictureOption.SHADER
                 shader = ShaderPreset.Custom(custom)
                 ambientLighting?.offForShader()
                 savedShader = custom.id
@@ -2121,6 +2238,7 @@ class PlayerStore(
                 if (menu == PlayerMenu.AUDIO) menu = null
             }
             TrackKind.SUBTITLE -> {
+                forgetHiddenSubtitle()
                 subtitleTrack.request(TrackChoice(id))
                 if (menu == PlayerMenu.SUBTITLES) menu = null
             }
@@ -2167,11 +2285,28 @@ class PlayerStore(
      * else through the engine's tracks, picked as the viewer's choice.
      */
     private fun cycleSubtitles() {
-        if (info.sourceSubtitles.isNotEmpty()) return session.cycleSourceSubtitles()
+        if (info.sourceSubtitles.isNotEmpty()) {
+            forgetHiddenSubtitle()
+            return session.cycleSourceSubtitles()
+        }
         val ids: List<Long?> = engineState.tracks.filter { it.kind == TrackKind.SUBTITLE }.map { it.id } + null
         if (ids.size == 1) return
         val current = selectedTrack(TrackKind.SUBTITLE)
         selectTrack(TrackKind.SUBTITLE, ids[(ids.indexOf(current) + 1) % ids.size], announce = true)
+    }
+
+    /** The viewer chose a subtitle, or none: what the shortcut hid before is no longer what they want back or hidden. */
+    private fun forgetHiddenSubtitle() {
+        hiddenSubtitle = null
+        hideNextSubtitle = false
+    }
+
+    private fun hideSubtitle(id: Long) {
+        hiddenSubtitle = id
+        hideNextSubtitle = false
+        session.onSubtitlesHidden(true)
+        subtitleTrack.request(TrackChoice(null))
+        engine.selectTrack(TrackKind.SUBTITLE, null)
     }
 
     /**
@@ -2186,10 +2321,7 @@ class PlayerStore(
             shown == null && hidden == null && info.transcoding && info.sourceSubtitles.any { it.selected } ->
                 showOsd(T.messages.burnedSubtitlesUseMenu)
             shown != null -> {
-                hiddenSubtitle = shown
-                session.onSubtitlesHidden(true)
-                subtitleTrack.request(TrackChoice(null))
-                engine.selectTrack(TrackKind.SUBTITLE, null)
+                hideSubtitle(shown)
                 if (menu == null) showOsd(T.player.osd.subtitlesOff)
             }
             hidden != null && engineState.tracks.any { it.kind == TrackKind.SUBTITLE && it.id == hidden } -> {
@@ -2212,8 +2344,9 @@ class PlayerStore(
         secondSubtitleTrack.resolve(TrackChoice(engineState.tracks.firstOrNull { it.kind == TrackKind.SUBTITLE && it.secondary }?.id)).id
 
     /** The chapters: the server's ([SessionInfo.chapters]) when it lists them, else the engine's. */
-    private fun chapters(): List<Chapter> =
-        info.chapters?.map { Chapter(it.title, it.startSeconds) } ?: engineState.chapters
+    private fun chapters(): List<Chapter> = lists().chapters ?: engineState.chapters
+
+    private fun lists(): InfoLists = infoLists(info to T.locale)
 
     /** The chapter playing at [position]: the last that starts at or before it, -1 before the first. */
     private fun chapterAt(chapters: List<Chapter>, position: Double): Int =
@@ -2297,12 +2430,7 @@ class PlayerStore(
         burst.cancel()
         scan.stop()
         subtitleSeekRestarts = null
-        pendingSeek = target
-        pendingSeekJob?.cancel()
-        pendingSeekJob = scope.launch {
-            delay(SEEK_SETTLE_TIMEOUT)
-            update { pendingSeek = null }
-        }
+        awaitSeek(target)
         val window = rewindWindow()
         if (window != null) {
             val behind = duration - target
@@ -2314,6 +2442,16 @@ class PlayerStore(
         return target
     }
 
+    /** The position shows [target] until the engine reports it there, or [SEEK_SETTLE_TIMEOUT] passed. */
+    private fun awaitSeek(target: Double) {
+        pendingSeek = target
+        pendingSeekJob?.cancel()
+        pendingSeekJob = scope.launch {
+            delay(SEEK_SETTLE_TIMEOUT)
+            update { pendingSeek = null }
+        }
+    }
+
     /** [seconds] within what the controls seek in ([seekDuration]). */
     private fun seekTarget(seconds: Double): Double {
         val duration = seekDuration()
@@ -2321,22 +2459,46 @@ class PlayerStore(
     }
 
     /**
-     * Moves the drag's preview to [fraction]. A video seeks along ([Scrubber]); a live window (each seek reopens the
-     * stream) and a watch-together room (each seek is the room's) wait for the release.
+     * Moves the drag's preview to [fraction]. A video seeks along ([Scrubber]); a live window, a transcode and a video
+     * in several files (a seek reopens the stream) and a watch-together room (each seek is the room's) wait for the
+     * release.
      */
     private fun scrubTo(fraction: Double) = update {
         val duration = seekDuration()
         if (!engineState.loaded || duration <= 0) return@update
-        val follow = rewindWindow() == null && !info.live && watch?.routesControls != true
-        scrubber.dragTo(fraction.coerceIn(0.0, 1.0) * duration, from = displayPosition(), follow = follow)
+        val follow = rewindWindow() == null && !info.live && !info.transcoding && !info.multipart && watch?.routesControls != true
+        if (!scrubber.active) endedInScrub = false
+        scrubber.dragTo(fraction.coerceIn(0.0, 1.0) * duration, duration, from = displayPosition(), follow = follow)
     }
 
     private fun commitScrub() = update { scrubber.commitNow() }
+
+    private fun cancelScrub() = update {
+        val back = scrubber.cancel() ?: return@update
+        awaitSeek(back)
+        playOnFromEnd()
+    }
+
+    /**
+     * Released before the end, a video that had played to it under the finger ([endedInScrub]) plays on. In a room the
+     * room's playback says whether it does.
+     */
+    private fun playOnFromEnd() {
+        if (endedInScrub && endWaits() && host.playbackAllowed && watch?.routesControls != true) setPaused(false)
+        endedInScrub = false
+    }
+
+    /**
+     * The end of the video leads nowhere yet: a scrub is under way (its release says where the video goes on), or a
+     * seek away from the end is on its way.
+     */
+    private fun endWaits(): Boolean = scrubber.active || pendingSeek?.let { it < engineState.durationSeconds - SEEK_SETTLED_SECONDS } == true
 
     /** The release: the seek to [seconds], left out when the drag's last seek went [alreadyThere]. */
     private fun onScrubCommitted(seconds: Double, alreadyThere: Boolean) {
         val target = seekTo(seconds, engineSeek = !alreadyThere)
         watch?.onLocalSeek(target)
+        playOnFromEnd()
         show()
     }
 
@@ -2353,13 +2515,15 @@ class PlayerStore(
     }
 
     /**
-     * What [chrome] goes by, from the state: its holds (picture in picture, the content strip, a menu, the sleep
-     * timer's question, a failure, a lost connection (its Close in reach) or an assistive technology, a scrub), the play
-     * state, the first frame and the delay.
+     * What [chrome] goes by, from the state: its holds (picture in picture, the content strip, a menu or a panel over
+     * the player, the sleep timer's question, a failure, a lost connection (its Close in reach) or an assistive
+     * technology, a scrub), the play state, the first frame and the delay.
      * With a remote or arrow keys the content strip holds nothing: it goes with the controls after [STRIP_HIDE_DELAY],
      * each key starting that over, as the controls do after theirs.
-     * A pause, from here or elsewhere (a media key, the sleep timer, a room, a cast sender), shows the controls, which
-     * stay while paused: a frozen picture never shows without its play button. The end of the file shows them too.
+     * A pause the viewer didn't give here (the sleep timer, a room, the system) shows the controls, which stay while
+     * paused; the viewer's own leaves hidden controls hidden ([hiddenPause]), the picture clear to look at, and so do
+     * the engine's late reports of a quick pause and play while the last one's symbol flashes. The end of the file
+     * shows them too.
      */
     private fun syncChrome() {
         fun holdIf(hold: ChromeHold, on: Boolean) = if (on) chrome.hold(hold) else chrome.release(hold)
@@ -2369,7 +2533,7 @@ class PlayerStore(
         holdIf(
             ChromeHold.PROMPT_INTERACTION,
             menu != null && menu != PlayerMenu.CONTENT_STRIP || sleep.asking != null || info.failure != null || info.connectionLost ||
-                assistiveTechnology,
+                assistiveTechnology || panelOver,
         )
         holdIf(ChromeHold.SCRUB, scrubber.active || scan.active)
         val delay = when {
@@ -2381,9 +2545,10 @@ class PlayerStore(
         val ended = engineState.loaded && engineState.eof
         val pausedNow = engineState.loaded && !ended && paused.resolve(engineState.paused)
         chrome.setPlaying(engineState.loaded && !ended && !pausedNow)
-        if (ended && !wasEnded || pausedNow && !wasPaused) chrome.show()
+        if (ended && !wasEnded || pausedNow && !wasPaused && !hiddenPause && transportFlash == null) chrome.show()
         wasEnded = ended
         wasPaused = pausedNow
+        if (ended || pausedNow) hiddenPause = false
     }
 
     /**
@@ -2403,9 +2568,19 @@ class PlayerStore(
         }
     }
 
-    /** [PlayerUiState.keepAwake]: playing, or on the way to it, unpaused and in sight. */
+    /**
+     * [PlayerUiState.keepAwake]: playing, or on the way to it, unpaused and in sight. While another video resolves the
+     * engine is still paused at the end of the last: the new one's own start counts.
+     */
     private fun keepAwake(status: PlaybackStatus, paused: Boolean): Boolean =
-        !released && !paused && (visible || pictureInPicture) && (status == PlaybackStatus.PLAYING || status.isLoading)
+        !released && (!paused || info.resolving && session.opensPlaying()) && (visible || pictureInPicture) &&
+            (status == PlaybackStatus.PLAYING || status.isLoading)
+
+    /** What pauses now isn't the viewer: their own pause or play with the controls hidden no longer keeps them so. */
+    private fun endHiddenTransport() {
+        hiddenPause = false
+        transportFlash = null
+    }
 
     private fun controlsVisible(): Boolean = lock == null && chrome.visible
 
@@ -2597,7 +2772,9 @@ class PlayerStore(
         // Credits to the end of a room already at its end have nothing left to skip, unless they play the next episode.
         val segments = segments().filterNot { it.toEnd && watchUi?.atMediaEnd == true && !playsNextEpisode(it) }
         skip.follow(displayPosition(), segments, info.skipping, ::autoSkipAllowed)
-        skip.tickWhile(playing = !scrubber.active && status() == PlaybackStatus.PLAYING)
+        // Credits don't move on to the next episode while the sleep timer asks whether anyone is still watching.
+        val asking = sleep.asking != null && skip.segment?.let(::playsNextEpisode) == true
+        skip.tickWhile(playing = !scrubber.active && !asking && status() == PlaybackStatus.PLAYING)
     }
 
     /**
@@ -2609,11 +2786,13 @@ class PlayerStore(
     private fun evaluateUpNext() {
         val next = info.nextEpisode
         val duration = engineState.durationSeconds
+        if (!atItemEnd()) stoppedAtEnd = false
         followEnd()
         // In picture in picture nobody answers a countdown: with auto-play on, the end plays the next episode at once,
-        // unless the server stopped this playback. Without it, up next waits at the end for the viewer's return.
-        if (pictureInPicture && atItemEnd() && next != null && next.autoplay && upNextEligible() && !info.stoppedByServer && !stoppedAtEnd &&
-            advancedInPictureInPicture != engineState.loadId
+        // unless the server stopped this playback or the sleep timer asks. Without it, up next waits at the end for the
+        // viewer's return.
+        if (pictureInPicture && atItemEnd() && !endWaits() && sleep.asking == null && next != null && next.autoplay && upNextEligible() &&
+            !info.stoppedByServer && !stoppedAtEnd && advancedInPictureInPicture != engineState.loadId
         ) {
             advancedInPictureInPicture = engineState.loadId
             return playNextEpisode()
@@ -2628,25 +2807,26 @@ class PlayerStore(
             else -> duration
         }
         // A server that stopped this playback lets the video play out, but the next one waits for the viewer.
-        // Credits that don't skip on their own play out: the button waits plain until the countdown's length before the end.
-        val creditsPlay = credits != null && next != null && !info.skipping.skipsOnItsOwn(SkipKind.CREDITS) &&
-            !atItemEnd() && displayPosition() < duration - next.countdownSeconds
-        val countdown = next?.countdownSeconds?.takeIf { next.autoplay && !info.stoppedByServer && !creditsPlay }
+        val countdown = next?.countdownSeconds?.takeIf { next.autoplay && !info.stoppedByServer }
         // While the skip button counts down to the next episode, it is up next; while the sleep timer asks whether
-        // anyone is still watching, up next waits for the answer.
-        val held = skip.counting && skip.segment?.toEnd == true || sleep.asking != null
-        if (upNext.follow(displayPosition(), duration, atItemEnd(), start, countdown, held)) playNextEpisode()
+        // anyone is still watching, up next waits for the answer, and during a scrub for its release.
+        val waits = endWaits()
+        val held = skip.counting && skip.segment?.toEnd == true || sleep.asking != null || waits
+        if (upNext.follow(displayPosition(), duration, atItemEnd(), start, countdown, held) && !waits) playNextEpisode()
         // A retry's countdown runs at the end, the finished video standing still; in the background, or while video may
         // not play (the profile picker over the player), neither runs.
-        upNext.tickWhile(playing = !scrubber.active && !backgrounded && host.playbackAllowed && (status() == PlaybackStatus.PLAYING || upNext.retrying))
+        upNext.tickWhile(
+            playing = !scrubber.active && !backgrounded && host.playbackAllowed && (status() == PlaybackStatus.PLAYING || upNext.retrying),
+            speed = engineState.speed.takeIf { it > 0 } ?: 1.0,
+        )
     }
 
     /**
      * The end with nothing after it ([SessionInfo.ended]) leaves the player: not for a guest whom the room keeps, nor
-     * where the sleep timer stopped the video at its end.
+     * where the sleep timer stopped the video at its end, nor while [endWaits].
      */
     private fun followEnd() {
-        if (!info.ended || !atItemEnd() || leavingAtEnd || stoppedAtEnd || watchUi?.canChangeEpisode == false) return
+        if (!info.ended || !atItemEnd() || endWaits() || leavingAtEnd || stoppedAtEnd || watchUi?.canChangeEpisode == false) return
         leavingAtEnd = true
         scope.launch { host.close() }
     }
@@ -2763,8 +2943,30 @@ class PlayerStore(
 
     // Sleep timer
 
+    /**
+     * Out of minutes, the timer asks whether anyone is still watching. While up next counts down it asks nothing: it
+     * then stands for the end of this video, which nothing moves on from. At the end it stops up next's countdown (a
+     * retry's) and goes off.
+     */
     private fun onSleepSecond(): Unit = update {
-        if (sleep.tick(mayAsk = !upNext.shown)) pauseForSleep()
+        when {
+            sleep.due && upNext.shown && atItemEnd() -> {
+                sleep.cancel()
+                upNext.interrupt()
+            }
+            sleep.due && upNext.counting -> sleep.setAtEndOfVideo()
+            sleep.tick() -> {
+                stopAtItemEnd()
+                pauseForSleep()
+            }
+        }
+    }
+
+    /** The sleep timer's stop, with the video at its end: nothing moves on from it. */
+    private fun stopAtItemEnd() {
+        if (!atItemEnd()) return
+        stoppedAtEnd = true
+        upNext.finish()
     }
 
     /**
@@ -2773,6 +2975,8 @@ class PlayerStore(
      * on.
      */
     private fun pauseForSleep() {
+        endedInScrub = false
+        endHiddenTransport()
         val room = watch?.takeIf { it.routesControls }
         when {
             stopsHereAlone() -> stopHere()
@@ -2787,7 +2991,6 @@ class PlayerStore(
     // Upstream
 
     private fun onChoices(choices: PlayerChoices) = update {
-        ambientLighting?.saved = choices.ambientLighting
         normalization = choices.audioNormalization
         channels = choices.audioChannels
         downmix = choices.downmix
@@ -2827,12 +3030,16 @@ class PlayerStore(
             alwaysOnTop = choices.alwaysOnTop
             if (choices.alwaysOnTop) host.setAlwaysOnTop(true)
         }
+        // Last: an imported shader's arrival may have started one above.
+        ambientLighting?.onSaved(choices.ambientLighting)
+        keepAmbientLightingAlone()
     }
 
     /**
      * As a title opens (once one resolved; with none, the global options), the picture options its scopes keep for it
      * apply where they differ from the previous title's as kept now: a change kept nowhere (the shader toggle's off, a
-     * fit while its scope keeps nothing) lasts into the next title, and a title that keeps another one switches.
+     * fit while its scope keeps nothing) lasts into the next title, and a title that keeps another one switches. What the
+     * viewer changes while the options are read stays, and so does ambient lighting ([keepAmbientLightingAlone]).
      */
     private suspend fun followPicture() {
         var opened = false
@@ -2842,32 +3049,76 @@ class PlayerStore(
             .map { it.item }
             .distinctUntilChanged { old, new -> new == null || (old?.serverId == new.serverId && old?.id == new.id) }
             .collect { item ->
+                if (opened) picked.clear()
                 val before = if (opened) preferences.picture(previous) else null
                 val picture = preferences.picture(item)
                 opened = true
                 previous = item
                 update {
-                    savedShader = picture.shaderPreset
-                    if (picture.fit != before?.fit) fit = picture.fit
-                    if (picture.zoom != before?.zoom) zoom = VideoLayout.normalizeZoom(picture.zoom)
-                    if (picture.shaderPreset != before?.shaderPreset) shader = runnable(ShaderPreset.of(picture.shaderPreset, customShaders))
+                    if (PictureOption.FIT !in picked && picture.fit != before?.fit) fit = picture.fit
+                    if (PictureOption.ZOOM !in picked && picture.zoom != before?.zoom) zoom = VideoLayout.normalizeZoom(picture.zoom)
+                    if (PictureOption.SHADER !in picked) {
+                        savedShader = picture.shaderPreset
+                        if (picture.shaderPreset != before?.shaderPreset) shader = runnable(ShaderPreset.of(picture.shaderPreset, customShaders))
+                    }
+                    keepAmbientLightingAlone()
                 }
             }
     }
 
     private fun onEngineState(new: EngineState) {
         val old = engineState
-        applyEngineState(old, new)
+        val played = old.copy(
+            positionSeconds = new.positionSeconds,
+            cacheStartSeconds = new.cacheStartSeconds,
+            cacheEndSeconds = new.cacheEndSeconds,
+            inputBytes = new.inputBytes,
+        )
+        // A seek on its way may land with this report, and what waited for it goes on.
+        if (new == played && pendingSeek == null) onPlayed(new) else applyEngineState(old, new)
         // After the state is published: the room may answer with commands.
         watchAdapter.onEngineState(old, new)
+    }
+
+    /**
+     * The video played on or the engine read ahead, and nothing else changed, several times a second: the prompts
+     * follow the position, and only what it moves is published ([passing]); the timeline while it is drawn.
+     */
+    private fun onPlayed(new: EngineState) {
+        val moved = new.positionSeconds != engineState.positionSeconds
+        engineState = new
+        if (moved) {
+            evaluateSkip()
+            evaluateUpNext()
+        }
+        publishPosition()
+    }
+
+    /** Publishes what goes by the position, or changes without the store being told ([passing]), and nothing else. */
+    private fun publishPosition() {
+        if (passing() != shownPassing) mutableState.value = buildState()
+        mutablePlayhead.value = buildPlayhead()
+        publishTimeline()
+    }
+
+    /** Publishes [timeline] while it is drawn; else its motion alone goes on, for the controls to come up with it. */
+    private fun publishTimeline() {
+        if (controlsVisible() || mutableTimeline.subscriptionCount.value > 0) {
+            mutableTimeline.value = buildTimeline()
+        } else {
+            motion = playheadMotion(displayPosition())
+        }
     }
 
     private fun applyEngineState(old: EngineState, new: EngineState) = update {
         engineState = new
         if (new.buffering != old.buffering) followBuffering(new.buffering)
         if (old.stats == null && new.stats != null) playbackInfo.statsArrived()
-        // A file's first frame: ambient lighting's stored setting comes back at the first one.
-        if (old.playbackRestarts == 0 && new.playbackRestarts > 0 && ambientLighting?.onFirstFrame() == true) onAmbientLightingOn()
+        // A file's first frame: ambient lighting's stored setting comes back at the first one, or once it was read.
+        if (old.playbackRestarts == 0 && new.playbackRestarts > 0) {
+            ambientLighting?.onFirstFrame()
+            keepAmbientLightingAlone()
+        }
         paused.onReport(old.paused, new.paused)
         muted.onReport(old.muted, new.muted)
         volume.onReport(old.volume, new.volume)
@@ -2889,9 +3140,7 @@ class PlayerStore(
             }
         }
         if (new.audioDevices != old.audioDevices) applyKeptOutput()
-        pendingSeek?.let { target ->
-            if (abs(playedPosition() - target) < settledSeconds()) clearPendingSeek()
-        }
+        settlePendingSeek()
         subtitleSeekRestarts?.let { restarts ->
             if (new.playbackRestarts > restarts) {
                 subtitleSeekRestarts = null
@@ -2899,7 +3148,8 @@ class PlayerStore(
             }
         }
         // A new file: nothing about the old one carries over, not even a track choice still on its way (the new file's
-        // ids are other tracks). A live rewind's reopen is the same file, its window kept.
+        // ids are other tracks), but what the viewer chose for the item while the same one loads anew ([startItem]). A
+        // live rewind's reopen is the same file, its window kept.
         if (old.loaded && !new.loaded && rewindWindow() == null) {
             scrubber.end()
             scan.stop()
@@ -2909,21 +3159,38 @@ class PlayerStore(
             subtitleSeekRestarts = null
             audioTrack.clear()
             subtitleTrack.clear()
+            // A download loads the item anew to show its subtitle.
+            if (hiddenSubtitle != null && downloadingSubtitle == null) hideNextSubtitle = true
             hiddenSubtitle = null
             secondSubtitleTrack.clear()
             roomSpeed = null
-            skip.reset()
-            upNext.reset()
-            nextRetries = 0
+            startItem()
             dismissSkipBadge()
         }
-        if (old.eof && !new.eof) stoppedAtEnd = false
+        if (!old.loaded && new.loaded) startItem()
+        if (hideNextSubtitle && new.loaded) new.selection(TrackKind.SUBTITLE).id?.let(::hideSubtitle)
+        if (!old.eof && new.eof && scrubber.active) endedInScrub = true
         if (!old.eof && new.eof && sleep.onVideoEnded()) {
             // The sleep timer was set for the end of this video: it stops here, without moving on.
             stoppedAtEnd = true
             upNext.finish()
             pauseForSleep()
         }
+    }
+
+    /**
+     * The file going or the one loaded is the session's item now: another one than before starts afresh. The same one
+     * again (another quality or version, the next of its files) keeps the prompts the viewer stopped and the subtitles
+     * hidden. The session names a new item around the time its file loads, before or after the old one goes.
+     */
+    private fun startItem() {
+        val item = session.info.value.item?.globalKey
+        if (item != null && item == startedItem) return
+        startedItem = item
+        hideNextSubtitle = false
+        skip.reset()
+        upNext.reset()
+        nextRetries = 0
     }
 
     private fun onSessionInfo(new: SessionInfo) = update {
@@ -2935,8 +3202,12 @@ class PlayerStore(
         // Previous, autoplay, a queue's entry): the controls name it for their usual time from its first frame.
         val previous = info.item
         val another = previous != null && new.item != null && new.item.id != previous.id
-        if (failed || another) chrome.show()
+        if (failed || another) {
+            endHiddenTransport()
+            chrome.show()
+        }
         info = new
+        if (another) resetSubtitleSearch()
         watchLiveUnasked()
         if (nextFailed) offerNextAgain()
         // The timeline goes while live without a window, its focus with it: Left and Right move focus along the buttons
@@ -2954,7 +3225,7 @@ class PlayerStore(
             liveTick = scope.launch {
                 while (true) {
                     delay(LIVE_TICK)
-                    update {}
+                    publishPosition()
                 }
             }
         }
@@ -2972,6 +3243,12 @@ class PlayerStore(
      */
     private fun settledSeconds(): Double = SEEK_SETTLED_SECONDS + (rewindWindow()?.segmentSeconds ?: 0.0)
 
+    /** The engine reports the position a seek is waiting for: the seek landed. */
+    private fun settlePendingSeek() {
+        val target = pendingSeek ?: return
+        if (abs(playedPosition() - target) < settledSeconds()) clearPendingSeek()
+    }
+
     private fun clearPendingSeek() {
         pendingSeek = null
         pendingSeekJob?.cancel()
@@ -2985,7 +3262,7 @@ class PlayerStore(
     // State
 
     /**
-     * Applies [block] and publishes the new state and timeline. A pin that goes away (resumed, menu closed, loaded)
+     * Applies [block] and publishes the new state, timeline and playhead. A pin that goes away (resumed, menu closed, loaded)
      * shows the controls with a fresh auto-hide timer, so they don't vanish the moment the user acts.
      */
     private inline fun update(block: () -> Unit) {
@@ -2997,6 +3274,7 @@ class PlayerStore(
         applyOptions()
         mutableState.value = buildState()
         mutableTimeline.value = buildTimeline()
+        mutablePlayhead.value = buildPlayhead()
     }
 
     /** Subtitles above the bottom controls while they show, back in place once they hide or the error takes them. */
@@ -3059,6 +3337,24 @@ class PlayerStore(
         }
     }
 
+    /**
+     * What [state] has that changes with no [update] of its own: what the position decides, the language, and ambient
+     * lighting, which goes off by itself where its shader can't be written.
+     */
+    private fun passing(): Passing {
+        val chapters = chapters()
+        val position = displayPosition()
+        return Passing(
+            chapter = chapterAt(chapters, position),
+            previousChapter = previousChapterIndex(chapters, position),
+            nextChapter = nextChapterIndex(chapters, position),
+            previousRestarts = shouldRestartBeforePreviousItem(position),
+            prompt = prompt(),
+            ambientLighting = ambientLighting?.enabled,
+            locale = T.locale,
+        )
+    }
+
     private fun buildState(): PlayerUiState {
         val locale = T.locale
         val status = status()
@@ -3068,11 +3364,11 @@ class PlayerStore(
         val currentSpeed = roomSpeed ?: speed.resolve(engineState.speed)
         val next = info.nextEpisode
         val window = rewindWindow()
-        val versions = PlayerStates.versions(info)
-        val chapterList = chapters()
-        val at = displayPosition()
+        val lists = lists()
+        val versions = lists.versions
+        val passing = passing().also { shownPassing = it }
         val chapterItems = chapterItems(
-            ChapterKey(chapterList, info.chapters?.map { it.imageUrl }.orEmpty(), chapterAt(chapterList, at), canSeek = watchUi?.canControl != false, locale),
+            ChapterKey(chapters(), lists.chapterImages, passing.chapter, canSeek = watchUi?.canControl != false, locale),
         )
         return PlayerUiState(
             versions = versions,
@@ -3108,10 +3404,10 @@ class PlayerStore(
             audioTracks = audioItems(TrackKey(engineState.tracks, selectedTrack(TrackKind.AUDIO), null, locale)),
             subtitleTracks = subtitleItems(TrackKey(engineState.tracks, selectedTrack(TrackKind.SUBTITLE), selectedSecondSubtitle(), locale)),
             customSpeed = customSpeed(currentSpeed to locale),
-            subtitleDelay = PlayerStates.delay(TrackKind.SUBTITLE, subtitleDelay.resolve(engineState.subtitleDelaySeconds), config),
-            audioDelay = PlayerStates.delay(TrackKind.AUDIO, audioDelay.resolve(engineState.audioDelaySeconds), config),
-            volume = PlayerStates.volume(volume.resolve(engineState.volume), muted.resolve(engineState.muted), maxVolume),
-            episodes = PlayerStates.episodeButtons(info, canChange = watchUi?.canChangeEpisode != false, positionSeconds = displayPosition()),
+            subtitleDelay = subtitleDelayState(subtitleDelay.resolve(engineState.subtitleDelaySeconds) to locale),
+            audioDelay = audioDelayState(audioDelay.resolve(engineState.audioDelaySeconds) to locale),
+            volume = volumeState(VolumeKey(volume.resolve(engineState.volume), muted.resolve(engineState.muted), maxVolume, locale)),
+            episodes = PlayerStates.episodeButtons(info, canChange = watchUi?.canChangeEpisode != false, pastStart = passing.previousRestarts),
             options = options(
                 PlayerOptions.Values(
                     fit = fit,
@@ -3131,7 +3427,7 @@ class PlayerStore(
                     versions = versions,
                     fileInfo = info.fileInfo && !info.live,
                     playbackInfo = infoShown,
-                    ambientLighting = ambientLighting?.enabled,
+                    ambientLighting = passing.ambientLighting,
                     hdr = (hdrRequest ?: hdr).takeIf { engine.features.hdrControl && hdrOutput != null },
                     sdrVideo = engineState.video?.dynamicRange == DynamicRange.SDR,
                     dolbyVisionConversion = dolbyVisionConversion.takeIf {
@@ -3146,19 +3442,20 @@ class PlayerStore(
                     audioDevice = audioDevice.resolve(engineState.audioDevice),
                     audioNormalization = normalization,
                     audioChannels = channels,
+                    centerBoost = downmix.centerBoostDb,
                     locale = locale,
                     passthroughSupported = config.audioPassthrough,
                     passthroughOn = config.audioPassthroughOn,
                     audioRendering = engineState.audioRendering,
                 ),
             ),
-            videoFit = PlayerOptions.videoFit(fit),
-            prompt = prompt(),
+            videoFit = videoFit(fit to locale),
+            prompt = passing.prompt,
             stillWatching = sleep.asking?.let(PlayerStates::stillWatching),
             error = info.failure?.let(PlayerStates::error),
             osd = osd,
             osdIcon = osdIcon,
-            // With the controls up their Play/Pause already shows the state: a pause brings them up.
+            // With the controls up their Play/Pause already shows the state.
             transportFlash = transportFlash.takeUnless { controlsVisible() },
             rotationLocked = rotationLocked.takeIf { config.profile == InputProfile.TOUCH },
             alwaysOnTop = alwaysOnTop.takeIf { host.keepsOnTop },
@@ -3176,26 +3473,33 @@ class PlayerStore(
             keepAwake = keepAwake(status, isPaused),
             hdrPicture = engineState.video?.dynamicRange.isHdr() && engineState.outputDynamicRange.isHdr(),
             chapters = chapterItems,
-            previousChapterTitle = previousChapterIndex(chapterList, at).takeIf { it >= 0 }?.let { chapterItems.getOrNull(it)?.title },
-            nextChapterTitle = nextChapterIndex(chapterList, at)?.let { chapterItems.getOrNull(it)?.title },
+            previousChapterTitle = chapterItems.getOrNull(passing.previousChapter)?.title,
+            nextChapterTitle = passing.nextChapter?.let { chapterItems.getOrNull(it)?.title },
             // Hidden by the subtitle shortcut, and not shown again since (the shortcut, a pick in the menu).
             subtitlesHidden = hiddenSubtitle != null && selectedTrack(TrackKind.SUBTITLE) == null,
-            queue = info.queue.map { QueueItem(it.key, it.title, it.subtitle, it.imageUrl, it.current, it.spoiler, it.titleCard) },
-            sourceAudioTracks = info.sourceAudio.takeIf { it.size > 1 }
-                ?.map { TrackItem(it.id.toLong(), it.label, it.detail, it.selected) }
-                .orEmpty(),
-            sourceSubtitleTracks = info.sourceSubtitles.takeIf { it.isNotEmpty() }
-                ?.let { rows ->
-                    listOf(TrackItem(id = null, label = T.player.track.off, detail = null, selected = rows.none { it.selected })) +
-                        rows.map { TrackItem(it.id.toLong(), it.label, it.detail, it.selected) }
-                }
-                .orEmpty(),
+            queue = lists.queue,
+            sourceAudioTracks = lists.sourceAudioTracks,
+            sourceSubtitleTracks = lists.sourceSubtitleTracks,
             subtitleSearch = subtitleSearchState(locale),
             fileInfo = fileInfo.takeIf { info.fileInfo && !info.live },
             settingsHighlighted = abs(zoom - 1.0) > ZOOM_HIGHLIGHT_EPSILON || (shaderFiles != null && shader != ShaderPreset.Off),
             sleepTimer = if (sleep.counting || sleep.atEndOfVideo) PlayerStates.sleepBanner(sleep.atEndOfVideo, sleep.secondsLeft) else null,
             playbackInfo = if (infoShown && !pictureInPicture) PlaybackInfoState(PlaybackInfoReader.visible(infoAutoHide, controlsVisible())) else null,
         )
+    }
+
+    /** [timeline]'s position and duration, and the engine's speed: at a live window's edge the position is the edge's. */
+    private fun buildPlayhead(): Playhead {
+        val position = displayPosition()
+        val window = rewindWindow()
+        return when {
+            window != null -> {
+                val atEdge = window.atEdge((window.windowSeconds - position).coerceAtLeast(0.0))
+                Playhead(if (atEdge) window.windowSeconds else position, window.windowSeconds, engineState.speed)
+            }
+            info.live -> Playhead(position, durationSeconds = 0.0, engineState.speed)
+            else -> Playhead(position, engineState.durationSeconds, engineState.speed)
+        }
     }
 
     private fun buildTimeline(): TimelineState {
@@ -3205,8 +3509,8 @@ class PlayerStore(
         val window = rewindWindow()
         if (window != null) {
             val now = clock.now().toEpochMilliseconds()
-            val scrub = preview?.let { PlayerStates.rewindScrub(it, scrubber.origin, window.windowSeconds, now, use24HourClock) }
-            return PlayerStates.rewindTimeline(position, window, scrub, now, use24HourClock)
+            val scrub = preview?.let { PlayerStates.rewindScrub(it, scrubber.origin, window.windowSeconds, now) { at -> clockTime(minuteKey(at, now)) } }
+            return PlayerStates.rewindTimeline(position, window, scrub, now) { at -> airedText(minuteKey(at, now)) }
         }
         if (info.live) return PlayerStates.liveTimeline(position)
         val duration = engineState.durationSeconds
@@ -3231,29 +3535,36 @@ class PlayerStore(
 
     /**
      * The clock time the video ends at ("21:43", "9:43 PM" on a 12-hour clock): now plus the time left at the speed,
-     * to the minute; null while nothing remains.
+     * to the minute; null while nothing remains. Every report of the position asks for it, and the platform builds a
+     * formatter for each time it writes and copies the time zone's table to read it, so the text is written once a minute.
      */
-    private fun finishClock(position: Double, duration: Double): String? {
+    private fun finishClock(position: Double, duration: Double): FinishClock? {
         val currentSpeed = roomSpeed ?: speed.resolve(engineState.speed)
         if (!engineState.loaded || duration <= 0 || currentSpeed <= 0) return null
         val leftMillis = ((duration - position) / currentSpeed * 1000).roundToLong()
         if (leftMillis <= 0) return null
-        val finish = clock.now().toEpochMilliseconds() + leftMillis
-        return clockTime(finish.floorDiv(1000L), use24HourClock)
+        val now = clock.now().toEpochMilliseconds()
+        return finishText(minuteKey(now + leftMillis, now))
     }
 
-    private fun TimelineState.withEndsAt(clockTime: String?): TimelineState =
-        if (clockTime == null) this else copy(endsAt = T.videoControls.endsAt(clockTime), finishClock = clockTime)
+    private fun minuteKey(epochMillis: Long, now: Long) =
+        MinuteKey(epochMillis.floorDiv(MINUTE_MILLIS), now.floorDiv(MINUTE_MILLIS), use24HourClock, T.locale)
+
+    private fun clockTime(minute: MinuteKey): String = clockTime(minute.epochMinute * 60, minute.use24HourClock)
+
+    private fun TimelineState.withEndsAt(finish: FinishClock?): TimelineState =
+        if (finish == null) this else copy(endsAt = finish.endsAt, finishClock = finish.time)
 
     /**
      * [TimelineState.motion] at [position]: while the engine plays a video (not live) with no seek or scrub under way,
      * the position moves on from where the engine reported it, timed from when that report came; null while it stands,
-     * so the bar shows the position as it is. The engine's own pause and speed count, not ones it hasn't reported yet:
-     * the played part stops where the engine did.
+     * so the bar shows the position as it is, and while the duration is unknown, when there is no bar to move along. The
+     * engine's own pause and speed count, not ones it hasn't reported yet: the played part stops where the engine did.
      */
     private fun playheadMotion(position: Double): PlayheadMotion? {
         val moving = !info.live && info.failure == null && scrubber.preview == null && burst.target == null && pendingSeek == null &&
-            engineState.loaded && !engineState.paused && !engineState.buffering && !engineState.eof && engineState.speed > 0
+            engineState.loaded && !engineState.paused && !engineState.buffering && !engineState.eof && engineState.speed > 0 &&
+            engineState.durationSeconds > 0
         if (!moving) return null
         val current = motion
         if (current != null && current.speed == engineState.speed && motionFrom == position) return current
@@ -3268,7 +3579,48 @@ class PlayerStore(
     private fun skipBadgeLabel(seconds: Int): String =
         if (seconds < 60) "$seconds${T.settings.secondsShort}" else formatTimecode(seconds.toDouble())
 
+    /** [passing]: the indexes are the chapters'. */
+    private data class Passing(
+        val chapter: Int,
+        val previousChapter: Int,
+        val nextChapter: Int?,
+        val previousRestarts: Boolean,
+        val prompt: PlayerPrompt?,
+        val ambientLighting: Boolean?,
+        val locale: String,
+    )
+
     private data class TrackKey(val tracks: List<Track>, val selected: Long?, val second: Long?, val locale: String)
+
+    private data class VolumeKey(val volume: Double, val muted: Boolean, val maxPercent: Int, val locale: String)
+
+    /** The state's lists made of the session's [info] alone, in the current language: the reports of a position leave them as they are. */
+    private class InfoLists(info: SessionInfo) {
+        val versions: VersionsMenu? = PlayerStates.versions(info)
+        val queue: List<QueueItem> = info.queue.map { QueueItem(it.key, it.title, it.subtitle, it.imageUrl, it.current, it.spoiler, it.titleCard) }
+        val sourceAudioTracks: List<TrackItem> = info.sourceAudio.takeIf { it.size > 1 }
+            ?.map { TrackItem(it.id.toLong(), it.label, it.detail, it.selected) }
+            .orEmpty()
+        val sourceSubtitleTracks: List<TrackItem> = info.sourceSubtitles.takeIf { it.isNotEmpty() }
+            ?.let { rows ->
+                listOf(TrackItem(id = null, label = T.player.track.off, detail = null, selected = rows.none { it.selected })) +
+                    rows.map { TrackItem(it.id.toLong(), it.label, it.detail, it.selected) }
+            }
+            .orEmpty()
+
+        /** The server's chapters ([SessionInfo.chapters]), null when it lists none, and their images. */
+        val chapters: List<Chapter>? = info.chapters?.map { Chapter(it.title, it.startSeconds) }
+        val chapterImages: List<String?> = info.chapters?.map { it.imageUrl }.orEmpty()
+    }
+
+    /**
+     * A minute of the clock and what else its text ([clockTime]) goes by: it is written again each minute ([writtenMinute]),
+     * for a device that moved to another time zone.
+     */
+    private data class MinuteKey(val epochMinute: Long, val writtenMinute: Long, val use24HourClock: Boolean, val locale: String)
+
+    /** The clock time a video ends at and the line that says so ([TimelineState.endsAt]). */
+    private class FinishClock(val time: String, val endsAt: String)
 
     private data class ChapterKey(val chapters: List<Chapter>, val images: List<String?>, val current: Int, val canSeek: Boolean, val locale: String)
 
@@ -3304,7 +3656,7 @@ class PlayerStore(
 
         override suspend fun pause() {
             if (released) return
-            setPaused(true)
+            setPaused(true, viewers = hiddenPause)
             awaitEngine { it.paused }
         }
 
@@ -3320,7 +3672,14 @@ class PlayerStore(
         override suspend fun setRate(rate: Double) {
             if (released) return
             update {
-                roomSpeed = watch?.roomRate
+                val before = roomSpeed ?: speed.resolve(engineState.speed)
+                // The room plays the viewer's own change back here before it has taken it, still naming its old speed:
+                // the player is at that speed already, which stays the one it plays at until the room names another.
+                if (roomSpeed != null || abs(rate - before) >= PlayerText.SPEED_EPSILON) {
+                    roomSpeed = watch?.roomRate
+                    // Around the speed the player already had: a correction, or its end.
+                    if (roomSpeed?.let { abs(it - before) < PlayerText.SPEED_EPSILON } == true) onSpeedCorrection()
+                }
                 engine.setSpeed(rate)
             }
         }
@@ -3422,3 +3781,6 @@ class PlayerStore(
 
 /** The screen lock's unlock button ([PlayerStore.lockScreen]): hidden or shown. */
 private enum class UnlockStage { HIDDEN, SHOWN }
+
+/** One of a title's stored picture options ([PictureChoices]). */
+private enum class PictureOption { FIT, ZOOM, SHADER }

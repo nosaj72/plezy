@@ -15,28 +15,35 @@ import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.MediaLibrary
 import com.edde746.plezy.model.MediaPerson
+import com.edde746.plezy.model.MediaPlaylist
 import com.edde746.plezy.model.SearchHit
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.TitleQuery
 import com.edde746.plezy.model.buildGlobalKey
 import com.edde746.plezy.model.compareLibraryCopies
+import com.edde746.plezy.model.drainPages
 import com.edde746.plezy.model.findTitleCopies
 import com.edde746.plezy.model.mergeLibraryCopies
 import com.edde746.plezy.model.parseGlobalKey
 import com.edde746.plezy.model.rankSearchHits
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 private const val TAG = "DataAggregation"
 
@@ -126,6 +133,9 @@ data class LibraryLookupResult(
     val failedServerIds: Set<ServerId>,
     val unqueriedServerIds: Set<ServerId>,
 )
+
+/** The playlists a title lookup found; [unansweredServerIds] may hold more: offline, failed, or too slow once one was found. */
+data class PlaylistLookupResult(val playlists: List<MediaPlaylist>, val unansweredServerIds: Set<ServerId>)
 
 /**
  * Fans the genuinely multi-server flows out to every online client and merges the answers: libraries, Continue
@@ -247,37 +257,35 @@ class DataAggregationService(
             identityKeysOf(item, targets[index]?.let { (serverId, id) -> externalIds[serverId]?.get(id) })
         }
 
+        // Every row is a group in its slot; one a later row links to an earlier group moves there and leaves its own empty.
         val keyToGroup = HashMap<String, Int>()
         val groups = mutableListOf<MutableList<MediaItem>>()
-        val groupSlots = LinkedHashMap<Int, Int>()
-        val result = mutableListOf<MediaItem>()
         for ((index, item) in items.withIndex()) {
             val keys = identityKeys[index]
-            if (buckets[index] !in duplicateBuckets || keys.isEmpty()) {
-                result += item
+            val touched = keys.mapNotNull(keyToGroup::get).distinct().sorted()
+            if (touched.isEmpty()) {
+                for (key in keys) keyToGroup[key] = groups.size
+                groups += mutableListOf(item)
                 continue
             }
-            val joined = keys.firstNotNullOfOrNull { keyToGroup[it] }
-            if (joined != null) {
-                groups[joined].add(item)
-                continue
+            val joined = touched.first()
+            for (other in touched.drop(1)) {
+                groups[joined] += groups[other]
+                groups[other].clear()
+                for (entry in keyToGroup) if (entry.value == other) entry.setValue(joined)
             }
-            val groupIndex = groups.size
-            groups += mutableListOf(item)
-            for (key in keys) keyToGroup[key] = groupIndex
-            groupSlots[result.size] = groupIndex
-            result += item
+            groups[joined] += item
+            for (key in keys) keyToGroup[key] = joined
         }
 
-        if (groupSlots.isEmpty()) return ContinueWatchingRows(result, emptyMap())
+        if (groups.all { it.size < 2 }) return ContinueWatchingRows(items, emptyMap())
         val lastPlayed = localLastPlayed()
         val copies = LinkedHashMap<String, List<MediaItem>>()
-        for ((slot, groupIndex) in groupSlots) {
-            val members = groups[groupIndex]
-            if (members.size < 2) continue
+        val result = groups.filter { it.isNotEmpty() }.map { members ->
+            if (members.size < 2) return@map members.single()
             val shown = preferLocallyLastPlayed(members, lastPlayed)
-            result[slot] = shown
             copies[shown.globalKey] = members.sortedWith { a, b -> compareLibraryCopies(a, b) }
+            shown
         }
         return ContinueWatchingRows(result, copies)
     }
@@ -642,13 +650,56 @@ class DataAggregationService(
         year: Int? = null,
         plexGuid: String? = null,
         season: ExternalSeasonRef? = null,
-    ): LibraryLookupResult {
+    ): LibraryLookupResult = lookUp(serverIds) { it.findByExternalIds(ids, kind, titles, year, plexGuid, season) }
+
+    /**
+     * [findByExternalIdsAcrossServers] without a title to search for (a link's): a server that needs one reads its
+     * library's ids instead ([MediaBackend.findByExternalIdsAlone]). That can take long, so once a server has a copy
+     * the others get [LATE_COPIES] more, for the copy the viewer watched there, and are unqueried after that.
+     */
+    suspend fun findByExternalIdsAloneAcrossServers(ids: ExternalIds, kind: MediaKind, serverIds: Set<ServerId>, plexGuid: String?): LibraryLookupResult {
+        val found = CompletableDeferred<Unit>()
+        return lookUp(serverIds) { client ->
+            untilFound(found) { client.findByExternalIds(ids, kind, plexGuid = plexGuid) ?: client.findByExternalIdsAlone(ids, kind) }
+        }
+    }
+
+    /** The playlists of [serverIds] titled [title], ignoring case, waiting for each server as [findByExternalIdsAloneAcrossServers] does. */
+    suspend fun findPlaylists(title: String, serverIds: Set<ServerId>): PlaylistLookupResult {
+        val wanted = title.trim().lowercase()
+        val found = CompletableDeferred<Unit>()
+        val legs = fanOut(clientsFor(serverIds), { "Playlist lookup failed on $it" }) { _, client ->
+            untilFound(found) {
+                drainPages(PLAYLISTS_PAGE_SIZE) { start, size -> client.fetchPlaylistsPage(playlistType = "", start = start, size = size) }
+                    .filter { it.title.trim().lowercase() == wanted }
+            }
+        }
+        return PlaylistLookupResult(legs.values.flatten(), serverIds - legs.succeeded)
+    }
+
+    /** What [read] finds on one server; null once [LATE_COPIES] have passed since another server completed [found]. */
+    private suspend fun <T> untilFound(found: CompletableDeferred<Unit>, read: suspend () -> List<T>?): List<T>? {
+        val copies = coroutineScope {
+            val reading = async { read() }
+            val late = async {
+                found.await()
+                delay(LATE_COPIES)
+            }
+            select {
+                reading.onAwait { it }
+                late.onAwait { null }
+            }.also { coroutineContext.cancelChildren() }
+        }
+        if (!copies.isNullOrEmpty()) found.complete(Unit)
+        return copies
+    }
+
+    /** What [lookup] finds on each of the online servers among [serverIds]. */
+    private suspend fun lookUp(serverIds: Set<ServerId>, lookup: suspend (MediaBackend) -> List<MediaItem>?): LibraryLookupResult {
         val clients = clientsFor(serverIds)
         val offline = serverIds - clients.keys
         if (clients.isEmpty()) return LibraryLookupResult(emptyList(), emptySet(), emptySet(), emptySet(), offline)
-        val legs = fanOut(clients, { "External-id lookup failed on $it" }) { _, client ->
-            client.findByExternalIds(ids, kind, titles, year, plexGuid, season)
-        }
+        val legs = fanOut(clients, { "External-id lookup failed on $it" }) { _, client -> lookup(client) }
         return LibraryLookupResult(
             items = mergeLibraryCopies(emptyList(), legs.values.flatten()),
             succeededServerIds = legs.succeeded,
@@ -733,6 +784,10 @@ class DataAggregationService(
 
     private companion object {
         val WHITESPACE = Regex("\\s+")
+
+        /** How long a server may still look for a title another server has already found. */
+        val LATE_COPIES = 1.seconds
+        const val PLAYLISTS_PAGE_SIZE = 200
     }
 }
 

@@ -3,6 +3,7 @@ package com.edde746.plezy.presentation.onboarding
 import com.edde746.plezy.app.BrowserMode
 import com.edde746.plezy.presentation.navigation.PlezyNavigator
 import com.edde746.plezy.presentation.navigation.Route
+import com.edde746.plezy.presentation.navigation.cover
 import com.edde746.plezy.profiles.BootRoute
 import kotlinx.coroutines.CompletableDeferred
 
@@ -20,12 +21,14 @@ import kotlinx.coroutines.CompletableDeferred
  */
 class Onboarding(
     private val navigator: PlezyNavigator,
-    private val openUrlAs: (String, BrowserMode) -> Boolean,
+    private val openUrlAs: suspend (String, BrowserMode) -> Boolean,
     private val closeInAppBrowser: () -> Unit,
     private val exitApp: () -> Unit,
     private val isTv: () -> Boolean,
     private val activeProfileId: () -> String? = { null },
     private val awaitEntry: suspend () -> Unit = {},
+    /** Waits until the active profile's screens have taken the last one's place. */
+    private val awaitScreens: suspend () -> Unit = {},
 ) : AccountsHost {
     /** Asks for profile PINs: the picker's, a profile's own and the binder's ([com.edde746.plezy.profiles.ProfileServices.pinPrompt]). */
     val pin = PinPrompter()
@@ -33,6 +36,15 @@ class Onboarding(
     /** The sign-in says the device's accounts were lost (Apple TV purged its data) until an account is added. */
     var recoveryRequired: Boolean = false
         private set
+
+    /**
+     * The sign-in's Back to the screen that opened it, until an account is added ([enter]). The app is then entered
+     * through the picker, which asks a profile's PIN: the sign-in doesn't stand in for it.
+     */
+    var leaveSignIn: (() -> Unit)? = null
+        private set
+
+    override val signingInAgain: Boolean get() = leaveSignIn != null
 
     private var pendingPick: CompletableDeferred<Boolean>? = null
 
@@ -42,7 +54,7 @@ class Onboarding(
     init {
         navigator.addRemovalListener { route ->
             // Leaving the picker a pick waits for (its Back) declines the pick.
-            if (route == Route.ProfilePicker(required = true)) {
+            if (route is Route.ProfilePicker && route.required) {
                 pendingPick?.complete(false)
                 pendingPick = null
             }
@@ -56,8 +68,9 @@ class Onboarding(
     override val tv: Boolean get() = isTv()
 
     /** Shows the sign-in or the required picker for [entry]; [BootRoute.MAIN] leaves the app as it is. */
-    fun enter(entry: BootRoute, recoveryRequired: Boolean) {
+    fun enter(entry: BootRoute, recoveryRequired: Boolean, leaveSignIn: (() -> Unit)? = null) {
         this.recoveryRequired = recoveryRequired
+        this.leaveSignIn = leaveSignIn
         when (entry) {
             BootRoute.SIGN_IN -> navigator.replaceStack(listOf(Route.SignIn))
             BootRoute.PICK_PROFILE -> navigator.replaceStack(listOf(Route.ProfilePicker(required = true)))
@@ -65,13 +78,22 @@ class Onboarding(
         }
     }
 
-    override fun open(route: Route) = navigator.navigate(route)
+    override fun open(route: Route) = navigator.navigateOverPicker(route)
 
     /** Settings' Add connection: for the profile active now, so Borrow is offered and a Plex account attaches to it. */
     fun addConnection() = navigator.navigate(Route.AddConnection(activeProfileId()))
 
     override fun back() {
         navigator.back()
+    }
+
+    override fun replace(from: Route, route: Route) {
+        navigator.navigateOverPicker(route)
+        navigator.remove(from)
+    }
+
+    override fun leave(from: Route) {
+        navigator.pop(from)
     }
 
     override suspend fun connectionAdded(from: Route, pickProfile: Boolean) {
@@ -83,18 +105,24 @@ class Onboarding(
             return
         }
         recoveryRequired = false
+        val profilesStood = leaveSignIn != null
+        leaveSignIn = null
         val stack = navigator.backStack.value
         when {
             stack.first() == Route.SignIn ->
-                if (pickProfile) navigator.replaceStack(listOf(Route.ProfilePicker(required = true))) else enterApp(Route.SignIn)
+                if (pickProfile || profilesStood) navigator.replaceStack(listOf(Route.ProfilePicker(required = true))) else enterApp(Route.SignIn)
             else -> {
-                val start = stack.indexOfFirst { it.isAddFlow }.takeIf { it > 0 } ?: stack.indexOf(from).coerceAtLeast(1)
-                navigator.replaceStack(stack.take(start))
+                // The flow closes where it is: over the picker covering the app, or under it.
+                val cover = stack.cover
+                val flow = if (from in cover) cover else stack.dropLast(cover.size)
+                navigator.pop(flow.drop(1).firstOrNull { it.isAddFlow } ?: from)
             }
         }
     }
 
     override suspend fun profileChosen(from: Route) {
+        // The picker covers the last profile's screens until the picked one's are there.
+        if (from is Route.ProfilePicker && from.covers) awaitScreens()
         pendingPick?.let {
             pendingPick = null
             it.complete(true)
@@ -103,7 +131,14 @@ class Onboarding(
         if (navigator.backStack.value.first() == from) enterApp(from) else navigator.pop(from)
     }
 
+    /** A link made its profile active: closes the picker covering the app, as a tap on the profile there does. */
+    suspend fun profilePickedByLink() {
+        navigator.backStack.value.cover.firstOrNull()?.let { profileChosen(it) }
+    }
+
     override fun leavePicker(from: Route) {
+        // A return's pick has no answer but a profile: whoever woke the device may not know the last one's PIN.
+        if (from is Route.ProfilePicker && from.covers) return exitApp()
         pendingPick?.let {
             pendingPick = null
             it.complete(false)
@@ -121,11 +156,22 @@ class Onboarding(
         navigator.replaceStack(listOf(Route.ProfilePicker(required = true)))
     }
 
-    override suspend fun pickProfile(): Boolean {
-        pendingPick?.complete(false)
+    override suspend fun pickProfile(): Boolean = pick(Route.ProfilePicker(required = true))
+
+    /**
+     * Covers the app with the picker, for a return to it that asks for a profile, and waits until one was made active;
+     * its Back leaves the app. False once the accounts went, and the picker with them.
+     */
+    suspend fun pickProfileOnReturn(): Boolean = pick(Route.ProfilePicker(required = true, covers = true))
+
+    private suspend fun pick(picker: Route.ProfilePicker): Boolean {
+        pendingPick?.let {
+            it.complete(false)
+            navigator.pop(Route.ProfilePicker(required = true))
+        }
         val pick = CompletableDeferred<Boolean>()
         pendingPick = pick
-        navigator.navigate(Route.ProfilePicker(required = true))
+        if (picker.covers) navigator.navigate(picker) else navigator.navigateOverPicker(picker)
         return pick.await()
     }
 
@@ -134,11 +180,11 @@ class Onboarding(
         val route = Route.BorrowConnection(profileId)
         val result = CompletableDeferred<Boolean>()
         pendingBorrow = route to result
-        navigator.navigate(route)
+        navigator.navigateOverPicker(route)
         return result.await()
     }
 
-    override fun openUrl(url: String, mode: BrowserMode): Boolean = openUrlAs(url, mode)
+    override suspend fun openUrl(url: String, mode: BrowserMode): Boolean = openUrlAs(url, mode)
 
     override fun closeBrowser() = closeInAppBrowser()
 
@@ -161,9 +207,18 @@ interface AccountsHost {
     /** The TV layout: QR sign-in first, Quick Connect started by itself. */
     val tv: Boolean
 
+    /** The sign-in shows over profiles whose sign-ins couldn't be read: what it adds is put back, never to another. */
+    val signingInAgain: Boolean get() = false
+
     fun open(route: Route)
 
     fun back()
+
+    /** Opens [route] in [from]'s place: Back from it goes where Back from [from] went. */
+    fun replace(from: Route, route: Route)
+
+    /** Closes the screen at [from], with what lies over it, if it still shows: its subject is gone. */
+    fun leave(from: Route)
 
     /**
      * A connection was added from [from]'s flow. On the sign-in the app is entered (the picker first when
@@ -174,7 +229,7 @@ interface AccountsHost {
     /** The picker at [from] made a profile active; a required one at the bottom enters the app once it can show whole. */
     suspend fun profileChosen(from: Route)
 
-    /** Back on the picker at [from]: a required one at the bottom leaves the app. */
+    /** Back on the picker at [from]: a required one at the bottom, or one covering the app, leaves the app. */
     fun leavePicker(from: Route)
 
     /** Nothing is left to use: back to the sign-in. */
@@ -196,7 +251,7 @@ interface AccountsHost {
      * Opens the web [url] as [mode] asks: over the app ([BrowserMode.IN_APP_WEB_VIEW], [BrowserMode.IN_APP_BROWSER])
      * or outside it; false when it didn't open so (the device has no such view, or nothing took the link).
      */
-    fun openUrl(url: String, mode: BrowserMode): Boolean
+    suspend fun openUrl(url: String, mode: BrowserMode): Boolean
 
     /** Closes the in-app view [openUrl] showed, if it still shows; nothing otherwise. */
     fun closeBrowser()

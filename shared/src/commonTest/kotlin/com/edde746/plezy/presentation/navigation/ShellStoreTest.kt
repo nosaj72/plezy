@@ -10,6 +10,7 @@ import com.edde746.plezy.presentation.navigation.TopLevelDestination.SETTINGS
 import com.edde746.plezy.settings.StartupSection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -214,6 +215,39 @@ class ShellStoreTest {
     }
 
     @Test
+    fun `a linked title opened as the player closes over an app gone offline shows in Downloads`() = runTest {
+        val shell = Shell(this, online, preferred = null)
+        val movie = Route.MediaDetail(com.edde746.plezy.model.ServerId("server_1"), "movie", offline = true)
+        shell.navigator.navigate(Route.Player)
+        shell.availability.value = online.copy(offline = true)
+        runCurrent()
+
+        // In one go, before anything that follows the stacks runs.
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            shell.navigator.remove(Route.Player)
+            shell.store.open(movie)
+        }
+        runCurrent()
+        assertEquals(listOf(Route.Downloads, movie), shell.stack)
+
+        // It stays as the app comes back online.
+        shell.availability.value = online
+        runCurrent()
+        assertEquals(listOf(Route.Downloads, movie), shell.stack)
+    }
+
+    @Test
+    fun `a linked title stays as the preferred start comes to show`() = runTest {
+        val shell = Shell(this, online, preferred = LIVE_TV)
+        val movie = Route.MediaDetail(com.edde746.plezy.model.ServerId("server_1"), "movie")
+        shell.store.open(movie)
+
+        shell.availability.value = online.copy(hasLiveTv = true)
+        runCurrent()
+        assertEquals(listOf(Route.Home, movie), shell.stack)
+    }
+
+    @Test
     fun aDownloadsStartOpensDownloads() = runTest {
         val shell = Shell(this, online, preferred = DOWNLOADS)
         assertEquals(DOWNLOADS, shell.selected)
@@ -292,6 +326,33 @@ class ShellStoreTest {
         runCurrent()
         assertEquals(HOME, shell.selected)
         assertEquals(listOf<Route>(Route.ProfilePicker(required = true)), shell.stack)
+
+        // Offline when the app is entered: Downloads opens.
+        shell.availability.value = online.copy(offline = true)
+        runCurrent()
+        shell.navigator.select(HOME)
+        runCurrent()
+        assertEquals(DOWNLOADS, shell.selected)
+        assertEquals(listOf(Route.Downloads), shell.stack)
+        assertTrue(shell.store.state.value.offline)
+    }
+
+    @Test
+    fun aPreferredDestinationShowingUnderAGateOpensOnceTheAppIsEntered() = runTest {
+        for (gate in listOf(Route.SignIn, Route.ProfilePicker(required = true))) {
+            val shell = Shell(this, online, preferred = LIVE_TV)
+            shell.navigator.replaceStack(listOf(gate))
+
+            shell.availability.value = online.copy(hasLiveTv = true)
+            runCurrent()
+            assertEquals(listOf(gate), shell.stack)
+
+            shell.navigator.select(shell.navigator.stacks.value.shown)
+            runCurrent()
+            assertEquals(LIVE_TV, shell.selected)
+            assertEquals(listOf(Route.LiveTv), shell.stack)
+            assertEquals(listOf<Route>(Route.Home), shell.navigator.stacks.value.stack(HOME), "the gate is gone")
+        }
     }
 
     @Test
@@ -338,6 +399,7 @@ class ShellStoreTest {
         assertEquals(ShellBack.EXIT_PROMPT, shell.store.back())
         assertTrue(shell.store.state.value.exitPrompt)
         assertEquals(ShellBack.EXIT, shell.store.back())
+        assertFalse(shell.store.state.value.exitPrompt, "an app the system keeps shows no prompt when it is opened again")
     }
 
     @Test

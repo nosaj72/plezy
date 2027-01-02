@@ -5,13 +5,13 @@ import PlezyKit
 /// bleed across the top (on iPhone, fading into the page under the title) or behind the whole page (iPad, the Mac,
 /// Apple TV: dark at the leading edge and the bottom), then the headline: the clear logo (recoloured on a light theme,
 /// `logo: .title`) or the title, the tagline, the metadata line and genres, the stats, the action row (Watchlist,
-/// Request, Watch trailer as buttons with their symbols and words, once the detail has settled: the lines it adds would
-/// move them under a press; on Apple TV focus starts on the first), the overview (`DetailOverview`);
+/// Request, Watch trailer as buttons with their symbols and words; on Apple TV focus starts on the first), the overview
+/// (`DetailOverview`);
 /// then the library availability, the cast as a shelf, the information (background, facts, recommenders, ratings,
 /// schedule, crew, tags with spoilers behind "Show spoiler tags"), the outbound links (none on Apple TV), the related
-/// titles and More like this. Centred on iPhone, at the leading edge in a readable column elsewhere. The opening item
-/// shows at once and the full detail fills in when it comes; the store's one-off message shows as a toast. Request
-/// opens the Seerr request sheet over it.
+/// titles and More like this. Centred on iPhone, at the leading edge in a readable column elsewhere. Until the detail has
+/// settled only the backdrop and the title show: the rest comes in together then, so nothing that showed moves. The
+/// store's one-off message shows as a toast. Request opens the Seerr request sheet over it.
 struct CatalogDetailScreen: View {
     let app: AppModel
 
@@ -22,6 +22,11 @@ struct CatalogDetailScreen: View {
     @Environment(\.screenSides) private var sides
     /// The toasts' band at the screen's foot (`toastRoom`): its height is the page's still, so nothing moves under a toast.
     @Environment(\.toastRoom) private var toastRoom
+    /// The title shows as its logo (`DetailLogoShown`), not its name.
+    @State private var logoShown = false
+
+    /// The headline's place for a logo on iPhone, which it rises from.
+    private static let logoSlot: CGFloat = 100
 
     init(app: AppModel, route: RouteCatalogDetail) {
         self.app = app
@@ -39,17 +44,28 @@ struct CatalogDetailScreen: View {
                 let width = proxy.size.width
                 let height = proxy.size.height + toastRoom
                 let backdropHeight = narrow ? min(width * 9 / 16 + proxy.safeAreaInsets.top, height * 0.6) : height * 0.75
+                // In the picture: the headline starts 140 pt above its foot, not above the bars' foot; a logo stands on
+                // its 100 pt slot's foot and rises as Detail's does, to 140 high and 80 % of the width, stopping 8 under
+                // the bars (shrinking within the slot where that's less).
+                let barFoot = proxy.safeAreaInsets.top
+                let head = max(backdropHeight - 140, barFoot)
+                let slotFoot = head + Self.logoSlot
+                let logo = DetailLogoBox(
+                    width: (width - sides.horizontal) * 0.8, height: min(140, slotFoot - barFoot - 8), slot: Self.logoSlot
+                )
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: dimens.sectionSpacing * 1.5) {
-                        CatalogHeadline(state: state, store: model.store, app: app, centred: narrow)
-                            .padding(.top, narrow ? max(backdropHeight - proxy.safeAreaInsets.top - 140, 0) : backdropHeight * 0.35)
+                        CatalogHeadline(state: state, store: model.store, app: app, centred: narrow, logo: narrow ? logo : nil)
+                            .padding(.top, narrow ? head - barFoot : backdropHeight * 0.35)
                             .padding(sides.insets)
-                        CatalogSections(
-                            state: state, store: model.store, actions: actions,
-                            navigate: { app.navigator.navigate(route: $0) }
-                        )
-                        if !related.isEmpty {
-                            RelatedRow(state: state, items: related, actions: actions)
+                        if state.settled {
+                            CatalogSections(
+                                state: state, store: model.store, actions: actions,
+                                navigate: { app.navigator.navigate(route: $0) }
+                            )
+                            if !related.isEmpty {
+                                RelatedRow(state: state, items: related, actions: actions)
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -58,10 +74,17 @@ struct CatalogDetailScreen: View {
                         // On iPhone the backdrop scrolls away with the headline, as Detail's: left behind the page,
                         // the cast and facts scrolled over it and their grey words sat on the picture.
                         if narrow {
-                            // The headline starts 140 pt above the picture's foot; the safe area's top is the bars'.
+                            // As Detail's fade: lightest at a logo's top; a name dimmed behind, one standing in for a
+                            // logo (while it loads, or failed) from the logo's box, as far as it can reach.
+                            let boxTop = slotFoot - logo.height
+                            let title: (top: CGFloat, foot: CGFloat) = logoShown
+                                ? (boxTop, slotFoot + 10) : state.item.logoUrl == nil ? (head, head + 34) : (boxTop, min(slotFoot, boxTop + 34))
                             CatalogBackdrop(
                                 url: state.item.backdropFor(targetPx: Int32(width * 2)), height: backdropHeight,
-                                narrow: (barFoot: proxy.safeAreaInsets.top, headline: backdropHeight - 140)
+                                scrim: HeroScrim.soft(
+                                    Palette.background, height: backdropHeight, statusBar: barFoot / backdropHeight,
+                                    titleTop: title.top / backdropHeight, titleFoot: title.foot / backdropHeight, logo: logoShown
+                                )
                             )
                                 .padding(.top, -proxy.safeAreaInsets.top)
                         }
@@ -70,7 +93,7 @@ struct CatalogDetailScreen: View {
                 .scrollIndicators(.hidden)
                 .background(alignment: .top) {
                     if !narrow {
-                        CatalogBackdrop(url: state.item.backdropFor(targetPx: Int32(width * 2)), height: height, narrow: nil)
+                        CatalogBackdrop(url: state.item.backdropFor(targetPx: Int32(width * 2)), height: height, scrim: nil)
                     }
                 }
                 #if os(iOS)
@@ -92,26 +115,26 @@ struct CatalogDetailScreen: View {
             .accessibilityIdentifier("catalogDetail.screen")
             .task { await model.state.observe() }
             .task(id: related.map(\.id)) { await actions.prepare(related) }
+            .onPreferenceChange(DetailLogoShown.self) { logoShown = $0 }
         }
     }
 }
 
 /// The title's backdrop, full bleed: on iPhone (`narrow`) across the top (`height`), scrolling with the page (its caller
-/// lifts it under the status bar), dimmed under the bars down to `barFoot` and from the headline's top (`headline`, both
-/// in points from its top) to the background at its foot (`HeroScrim.top`); elsewhere behind the whole page, dark at
-/// the leading edge and the bottom so the details read over it.
+/// lifts it under the status bar), dimmed by `scrim` (`HeroScrim.soft`); elsewhere behind the whole page, dark at the
+/// leading edge and the bottom so the details read over it.
 private struct CatalogBackdrop: View {
     let url: String?
     let height: CGFloat
-    let narrow: (barFoot: CGFloat, headline: CGFloat)?
+    let scrim: LinearGradient?
 
     var body: some View {
         ZStack {
             if let url {
                 RemoteImage(url: url, alignment: .top)
             }
-            if let narrow {
-                HeroScrim.top(Palette.background, barFoot: narrow.barFoot / height, headline: narrow.headline / height)
+            if let scrim {
+                scrim
             } else {
                 LinearGradient(
                     stops: [.init(color: Palette.background.opacity(0.9), location: 0), .init(color: Palette.background.opacity(0.2), location: 0.6)],
@@ -126,21 +149,26 @@ private struct CatalogBackdrop: View {
         .frame(height: height)
         .frame(maxWidth: .infinity)
         .clipped()
-        .ignoresSafeArea(edges: narrow == nil ? .all : .horizontal)
+        .ignoresSafeArea(edges: scrim == nil ? .all : .horizontal)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 }
 
 /// The headline: the clear logo (or the title where there is none, or until it comes), the tagline, the metadata line,
-/// the genres and the stats, then the action row and the overview. `centred` on iPhone.
+/// the genres and the stats, then the action row and the overview; until the detail has settled the title alone.
+/// `centred` on iPhone.
 private struct CatalogHeadline: View {
     let state: CatalogDetailUiState
     let store: CatalogDetailStore
     let app: AppModel
     let centred: Bool
+    /// Where a logo goes on iPhone: rising from its slot (`DetailLogoBox`); elsewhere a box of its own.
+    let logo: DetailLogoBox?
 
     @Environment(\.formFactor) private var formFactor
+    /// The logo has loaded: until then, and when it fails, the name stands in for it.
+    @State private var logoLoaded = false
     /// The focused action, by name.
     @FocusState private var action: String?
     /// Request opened the request sheet, which is still up: as it goes, focus comes back to Request.
@@ -156,23 +184,25 @@ private struct CatalogHeadline: View {
             #else
             titleArt
             #endif
-            if let tagline = state.tagline {
-                Text(tagline)
-                    .font(.callout.italic())
-                    .foregroundStyle(Palette.onSurfaceVariant)
-            }
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                Text(line.text)
-                    .font(.subheadline)
-                    .foregroundStyle(Palette.onSurfaceVariant)
-                    .accessibilityIdentifier(line.id)
-            }
-            if state.hasActions {
-                actionRow.padding(.vertical, 4)
-            }
-            if let overview = state.overview {
-                DetailOverview(text: overview, id: "catalogDetail.overview", color: Palette.onBackdropVariant)
-                    .multilineTextAlignment(.leading)
+            if state.settled {
+                if let tagline = state.tagline {
+                    Text(tagline)
+                        .font(.callout.italic())
+                        .foregroundStyle(secondary)
+                }
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    Text(line.text)
+                        .font(.subheadline)
+                        .foregroundStyle(secondary)
+                        .accessibilityIdentifier(line.id)
+                }
+                if state.hasActions {
+                    actionRow.padding(.vertical, 4)
+                }
+                if let overview = state.overview {
+                    DetailOverview(text: overview, id: "catalogDetail.overview", color: Palette.onBackdropVariant)
+                        .multilineTextAlignment(.leading)
+                }
             }
         }
         .multilineTextAlignment(centred ? .center : .leading)
@@ -189,6 +219,9 @@ private struct CatalogHeadline: View {
         }
         #endif
     }
+
+    /// The tagline's and the facts' colour: on iPhone over the picture's fade, as Detail's facts.
+    private var secondary: Color { centred ? Palette.onBackdropVariant : Palette.onSurfaceVariant }
 
     /// The metadata line, the genres and the stats (`catalogDetail.stats`), each a line where the title has it.
     private var lines: [(id: String, text: String)] {
@@ -208,13 +241,25 @@ private struct CatalogHeadline: View {
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier("catalogDetail.title")
         return Group {
-            if let logo = state.item.logoUrl {
-                RemoteImage(
-                    artwork: Artwork.companion.fixed(url: logo), contentMode: .fit, alignment: centred ? .bottom : .bottomLeading,
-                    logo: .title, placeholder: { _ in name }
+            if let url = state.item.logoUrl {
+                let image = RemoteImage(
+                    artwork: Artwork.companion.fixed(url: url), contentMode: .fit, alignment: centred ? .bottom : .bottomLeading,
+                    logo: .title, placeholder: { _ in name },
+                    onResult: { logoLoaded = $0 == .loaded }
                 )
-                .frame(maxWidth: formFactor == .tv ? 560 : 320)
-                .frame(height: formFactor == .tv ? 160 : 100)
+                Group {
+                    if let logo, let slot = logo.slot {
+                        Color.clear
+                            .frame(maxWidth: logo.width)
+                            .frame(height: slot)
+                            .overlay(alignment: .bottom) { image.frame(height: logo.height) }
+                    } else {
+                        image
+                            .frame(maxWidth: formFactor == .tv ? 560 : 320)
+                            .frame(height: formFactor == .tv ? 160 : 100)
+                    }
+                }
+                .preference(key: DetailLogoShown.self, value: logoLoaded)
                 .accessibilityLabel(state.title)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("catalogDetail.logo")
@@ -236,6 +281,8 @@ private struct CatalogHeadline: View {
             ActionRow(spacing: spacing) { actions(labelled: false) }
         }
         #if os(tvOS)
+        // As wide as the headline: Up from any cast card reaches the actions, not only from the cards under them.
+        .frame(maxWidth: .infinity, alignment: centred ? .center : .leading)
         .focusSection()
         #endif
     }
@@ -274,6 +321,7 @@ private struct CatalogHeadline: View {
         case nil: "plus.circle"
         case .available, .partiallyAvailable: "checkmark.circle"
         case .processing, .requested: "clock"
+        case .failed: "exclamationmark.circle"
         case .blocklisted: "nosign"
         }
     }
@@ -337,7 +385,7 @@ private struct CatalogSections: View {
         VStack(alignment: .leading, spacing: dimens.sectionSpacing * 1.5) {
             // Not where Request's Available status already says Seerr has it.
             if !(state.library is CatalogLibrarySectionSaidByStatus) {
-                LibrarySection(section: state.library, leads: state.settled && state.firstAction == nil) { copy in
+                LibrarySection(section: state.library, leads: state.firstAction == nil) { copy in
                     guard let serverId = copy.item.serverId else { return }
                     navigate(RouteMediaDetail(
                         serverId: serverId, itemId: copy.item.id, initialSeasonId: nil, initialEpisodeId: nil, offline: false
@@ -349,7 +397,7 @@ private struct CatalogSections: View {
                 ShelfRow(title: state.castTitle, items: Array(state.cast.enumerated()), id: \.offset) { index, member in
                     let person = state.personRoute(index: Int32(index))
                     DetailCastCard(
-                        member: CastUi(personId: nil, name: member.name, role: member.secondary, image: Artwork.companion.fixed(url: member.imageUrl)),
+                        member: CastUi(personId: nil, name: member.name, role: member.secondary, image: Artwork.companion.fixed(url: member.imageUrl), credit: nil),
                         width: dimens.cardWidth(.poster) * 0.8,
                         action: person.map { route -> () -> Void in { navigate(route) } }
                     )

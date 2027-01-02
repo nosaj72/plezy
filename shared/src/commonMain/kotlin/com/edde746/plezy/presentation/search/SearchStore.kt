@@ -26,8 +26,11 @@ import com.edde746.plezy.servers.DeletionEvent
 import com.edde746.plezy.servers.RemovalEvent
 import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.servers.SearchAggregationResult
+import com.edde746.plezy.servers.WatchLanding
 import com.edde746.plezy.servers.WatchStateChangeType
 import com.edde746.plezy.servers.WatchStateEvent
+import com.edde746.plezy.servers.WatchStateStore
+import com.edde746.plezy.servers.one
 import com.edde746.plezy.strings.T
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -149,6 +152,8 @@ class SearchDeps(
     val menu: (MediaItem) -> Unit,
     /** Watch-state changes: a shown title they touch (other than its progress) is fetched again from its server. */
     val watchStates: Flow<WatchStateEvent>,
+    /** The watch state the app knows over the servers': the titles show it. */
+    val watchState: WatchStateStore? = null,
     /** Titles whose metadata was edited: a shown one is fetched again from its server. */
     val edited: Flow<EditedItem> = emptyFlow(),
     /** The removals the user makes: a title being deleted leaves the results at once. */
@@ -181,10 +186,13 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
     /** Snackbars: a partial or failed search. */
     val messages: SharedFlow<String> = mutableMessages.asSharedFlow()
 
-    private val mutableLanded = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val landed = Channel<Unit>(Channel.CONFLATED)
 
-    /** A submitted search's results landed: the UI moves focus to the first result. */
-    val focusFirstResult: SharedFlow<Unit> = mutableLanded.asSharedFlow()
+    /**
+     * A submitted search's results landed: the UI moves focus to the first result. Those that land before the screen
+     * shows (a link's search, [search]) wait for it, unless the text changes first.
+     */
+    val focusFirstResult: Flow<Unit> = landed.receiveAsFlow()
 
     private val fieldFocus = Channel<Unit>(Channel.CONFLATED)
 
@@ -217,6 +225,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
     init {
         scope.launch { deps.watchStates.collect(::onWatchState) }
         scope.launch { deps.cardChanges.collect { if (result != null) publish(searching = mutableState.value.searching) } }
+        deps.watchState?.let { known -> scope.launch { known.changes.collect { onMarks(known) } } }
         scope.launch { deps.edited.collect { edit -> refetch(edit.serverId) { it.id == edit.itemId } } }
         scope.launch {
             deps.removals.collect {
@@ -247,19 +256,19 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         val query = value.trim()
         if (query.isEmpty()) return clear()
         // Text moving off a submitted query drops its focus: the results of what is typed now were not asked for.
-        if (focusQuery != query) focusQuery = null
+        if (focusQuery != query) dropResultFocus()
         // Text diverging from the running search invalidates it.
         if (inFlightQuery != null && inFlightQuery != query) cancelSearch()
         debounceJob?.cancel()
         if (query == lastSearched && inFlightQuery == null && result != null) {
-            publish(searching = false)
+            publishQuery(searching = false)
             return
         }
         if (query == inFlightQuery) {
-            publish(searching = true)
+            publishQuery(searching = true)
             return
         }
-        publish(searching = mutableState.value.searching)
+        publishQuery(searching = mutableState.value.searching)
         debounceJob = scope.launch {
             delay(deps.debounce)
             run(query)
@@ -274,12 +283,26 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         val query = text.trim()
         if (query.isEmpty()) return
         if (query == lastSearched && inFlightQuery == null && mutableState.value.results.isNotEmpty()) {
-            mutableLanded.tryEmit(Unit)
+            landed.trySend(Unit)
             return
         }
         focusQuery = query
         debounceJob?.cancel()
         if (inFlightQuery != query) run(query)
+    }
+
+    /**
+     * Searches [query] at once in place of whatever was typed, searched and filtered, and focuses its first result as it
+     * lands: a search asked for from outside the screen (a `plezy://search` link). Without a [query] the screen is empty
+     * and its field takes focus.
+     */
+    fun search(query: String?) {
+        clear()
+        if (query == null) return focusField()
+        // A field focus still waiting for the screen would take it from the results.
+        fieldFocus.tryReceive()
+        setQuery(query)
+        submit()
     }
 
     /** Runs the query on screen again (Ctrl/Cmd+R). */
@@ -297,7 +320,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         cancelSearch()
         generation++
         lastSearched = null
-        focusQuery = null
+        dropResultFocus()
         result = null
         mutableState.value = SearchUiState("", SearchPhase.IDLE, emptyList(), SearchFilter.All, emptyList(), false)
     }
@@ -312,8 +335,13 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         item(key)?.let(deps.menu)
     }
 
-    private fun item(key: String): MediaItem? = result?.candidates?.firstOrNull { it.globalKey == key }
-        ?: result?.hits?.firstNotNullOfOrNull { (it as? SearchHit.Media)?.item?.takeIf { item -> item.globalKey == key } }
+    private fun item(key: String): MediaItem? = (
+        result?.candidates?.firstOrNull { it.globalKey == key }
+            ?: result?.hits?.firstNotNullOfOrNull { (it as? SearchHit.Media)?.item?.takeIf { item -> item.globalKey == key } }
+        )?.let(::known)
+
+    /** [item] with the watch state the app knows. */
+    private fun known(item: MediaItem): MediaItem = deps.watchState?.apply(item) ?: item
 
     fun selectFilter(filter: SearchFilter) {
         if (filter !in mutableState.value.filters) return
@@ -322,6 +350,12 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
     }
 
     fun close() = scope.cancel()
+
+    /** No results take focus any more: those awaited, or landed before the screen showed. */
+    private fun dropResultFocus() {
+        focusQuery = null
+        landed.tryReceive()
+    }
 
     private fun cancelSearch() {
         searchJob?.cancel()
@@ -333,10 +367,11 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         cancelSearch()
         val runGeneration = ++generation
         inFlightQuery = query
-        publish(searching = true)
+        publishQuery(searching = true)
         searchJob = scope.launch {
             deps.hiddenLibrariesReady()
             watchHiddenLibraries()
+            val land = deps.watchState?.landing()
             val answer = try {
                 deps.search(query, deps.hiddenLibraryKeys())
             } catch (e: CancellationException) {
@@ -351,7 +386,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
             }
             if (runGeneration != generation) return@launch
             inFlightQuery = null
-            land(query, answer)
+            land(query, if (land == null) answer else answer.through(land))
         }
     }
 
@@ -373,7 +408,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         publish(searching = false)
         if (focusQuery == query) {
             focusQuery = null
-            if (query == text.trim() && mutableState.value.results.isNotEmpty()) mutableLanded.tryEmit(Unit)
+            if (query == text.trim() && mutableState.value.results.isNotEmpty()) landed.trySend(Unit)
         }
     }
 
@@ -394,10 +429,24 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         refetch(event.serverId) { event.affectsItem(it.id) }
     }
 
+    /** What the app knows of the titles' watch state changed: what the servers took of it stays in the titles. */
+    private fun onMarks(known: WatchStateStore) {
+        val shown = result ?: return
+        result = shown.through(known::settled)
+        publish(searching = mutableState.value.searching)
+    }
+
+    /** The answer with its titles gone through [land]. */
+    private fun SearchAggregationResult.through(land: WatchLanding): SearchAggregationResult = copy(
+        hits = hits.map { if (it is SearchHit.Media) SearchHit.Media(land.one(it.item)) else it },
+        candidates = land(candidates),
+    )
+
     private suspend fun refetch(serverId: ServerId, affects: (MediaItem) -> Boolean) {
         val shown = result ?: return
         val touched = shown.candidates.filter { it.serverId == serverId.value && affects(it) }
         for (stale in touched) {
+            val land = deps.watchState?.landing()
             val fetched = try {
                 deps.fetchItem(serverId, stale.id)
             } catch (e: CancellationException) {
@@ -406,7 +455,8 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
                 Log.w(TAG, e) { "Refreshing ${stale.globalKey} failed" }
                 null
             } ?: continue
-            replace(stale.globalKey, mergeFetchedMediaItem(fetched, serverId, stale))
+            val fresh = mergeFetchedMediaItem(fetched, serverId, stale)
+            replace(stale.globalKey, land?.one(fresh) ?: fresh)
         }
     }
 
@@ -435,6 +485,12 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
                 if (inFlight != null) run(inFlight) else if (lastSearched != null && text.isNotBlank()) refresh()
             }
         }
+    }
+
+    /** The text or the search under way changed, not the results: those shown stay as they are. */
+    private fun publishQuery(searching: Boolean) {
+        val current = mutableState.value
+        if (current.phase == SearchPhase.RESULTS) mutableState.value = current.copy(query = text, searching = searching) else publish(searching)
     }
 
     private fun publish(searching: Boolean) {
@@ -479,7 +535,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
     }
 
     private fun row(hit: SearchHit): SearchResultUi = when (hit) {
-        is SearchHit.Media -> mediaRow(hit.item)
+        is SearchHit.Media -> mediaRow(known(hit.item))
         is SearchHit.Person -> personRow(hit.person)
     }
 
@@ -496,7 +552,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
             card = card,
             source = parts.takeIf { it.isNotEmpty() }?.joinToString(SOURCE_SEPARATOR),
             backend = item.backend,
-            label = listOfNotNull(card.title, card.caption.takeIf { titledByShow }).joinToString(T.detail.listSeparator),
+            label = (listOfNotNull(card.title, card.caption.takeIf { titledByShow }) + parts).joinToString(T.detail.listSeparator),
         )
     }
 
@@ -522,16 +578,21 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         const val LIMIT = 100
         const val SOURCE_SEPARATOR = " • "
         val KIND_ORDER = listOf(
-            MediaKind.MOVIE, MediaKind.SHOW, MediaKind.SEASON, MediaKind.EPISODE, MediaKind.ARTIST,
+            MediaKind.MOVIE, MediaKind.SHOW, MediaKind.SEASON, MediaKind.EPISODE, MediaKind.CLIP, MediaKind.ARTIST,
             MediaKind.ALBUM, MediaKind.TRACK, MediaKind.COLLECTION, MediaKind.PLAYLIST,
         )
     }
 }
 
-/** Where selecting [item] goes: a collection's grid, a season its show's detail at it, else its detail seeded with [item]. */
+/**
+ * Where selecting [item] goes: a collection's grid, an artist or an album its music screen, a season its show's detail
+ * at it, else its detail seeded with [item].
+ */
 internal fun itemRoute(item: MediaItem, server: ServerId): Route {
     return when (item.kind) {
         MediaKind.COLLECTION -> Route.CollectionDetail(server, item.id)
+        MediaKind.ARTIST -> Route.MusicArtist(server.value, item.id)
+        MediaKind.ALBUM -> Route.MusicAlbum(server.value, item.id)
         MediaKind.SEASON -> seasonRoute(server, item)
         else -> Route.MediaDetail(server, item.id).seeded(item)
     }
@@ -542,6 +603,7 @@ private fun kindLabel(kind: MediaKind): String = when (kind) {
     MediaKind.SHOW -> T.libraries.groupings.shows
     MediaKind.SEASON -> T.libraries.groupings.seasons
     MediaKind.EPISODE -> T.libraries.groupings.episodes
+    MediaKind.CLIP -> T.common.mediaKind.clip
     MediaKind.ARTIST -> T.libraries.groupings.artists
     MediaKind.ALBUM -> T.libraries.groupings.albums
     MediaKind.TRACK -> T.libraries.groupings.tracks

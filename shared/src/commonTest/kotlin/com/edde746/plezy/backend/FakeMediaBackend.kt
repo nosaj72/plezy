@@ -74,6 +74,9 @@ open class FakeMediaBackend(
     var search: suspend (query: String, limit: Int, excluded: Set<String>) -> List<MediaItem> = { _, _, _ -> throw NotScripted("searchItems") }
     var people: suspend (query: String, limit: Int, excluded: Set<String>) -> List<MediaPerson> = { _, _, _ -> throw NotScripted("searchPeople") }
     var items: suspend (id: String) -> MediaItem? = { throw NotScripted("fetchItem") }
+
+    /** The server's own answer when the cache may not stand in for it; [items]'s unless scripted. */
+    var serverItems: suspend (id: String) -> MediaItem? = { items(it) }
     var children: suspend (parentId: String) -> List<MediaItem> = { throw NotScripted("fetchChildren") }
     var childrenPage: suspend (parentId: String, start: Int?, size: Int?) -> LibraryPage<MediaItem> = { _, _, _ -> throw NotScripted("fetchChildrenPage") }
     var personMediaPage: suspend (personId: String, start: Int?, size: Int?) -> LibraryPage<MediaItem> = { _, _, _ -> throw NotScripted("fetchPersonMediaPage") }
@@ -82,6 +85,9 @@ open class FakeMediaBackend(
     var externalIds: suspend (itemId: String) -> ExternalIds = { throw NotScripted("fetchExternalIds") }
     var byExternalIds: suspend (ExternalIds, MediaKind, List<String>, Int?, String?, ExternalSeasonRef?) -> List<MediaItem>? =
         { _, _, _, _, _, _ -> throw NotScripted("findByExternalIds") }
+    var playlistsPage: suspend (playlistType: String, start: Int, size: Int) -> LibraryPage<MediaPlaylist> = { _, _, _ -> throw NotScripted("fetchPlaylistsPage") }
+    var playlistMetadata: suspend (String) -> MediaPlaylist? = { throw NotScripted("fetchPlaylistMetadata") }
+    var byExternalIdsAlone: suspend () -> List<MediaItem>? = { null }
     var markWatchedHandler: suspend (MediaItem) -> Unit = { throw NotScripted("markWatched") }
     var writePlayStateHandler: suspend (MediaItem, Duration, Boolean, Instant) -> Unit = { _, _, _, _ -> throw NotScripted("writePlayState") }
     var markUnwatchedHandler: suspend (MediaItem) -> Unit = { throw NotScripted("markUnwatched") }
@@ -127,7 +133,9 @@ open class FakeMediaBackend(
     override suspend fun searchPeople(query: String, limit: Int, excludedLibraryIds: Set<String>): List<MediaPerson> =
         record("searchPeople") { people(query, limit, excludedLibraryIds) }
 
-    override suspend fun fetchItem(id: String): MediaItem? = record("fetchItem:$id") { items(id) }
+    override suspend fun fetchItem(id: String, cached: Boolean): MediaItem? = record("fetchItem:$id") { if (cached) items(id) else serverItems(id) }
+
+    override suspend fun fetchItems(ids: List<String>): List<MediaItem> = record("fetchItems:$ids") { ids.mapNotNull { items(it) } }
 
     override suspend fun fetchChildren(parentId: String): List<MediaItem> = record("fetchChildren:$parentId") { children(parentId) }
 
@@ -166,7 +174,15 @@ open class FakeMediaBackend(
         season: ExternalSeasonRef?,
     ): List<MediaItem>? = record("findByExternalIds") { byExternalIds(ids, kind, titles, year, plexGuid, season) }
 
-    override suspend fun markWatched(item: MediaItem) = record("markWatched:${item.id}") { markWatchedHandler(item) }
+    override suspend fun findByExternalIdsAlone(ids: ExternalIds, kind: MediaKind): List<MediaItem>? = record("findByExternalIdsAlone") { byExternalIdsAlone() }
+
+    /** The time each [markWatched] had a play at, in order; null for a mark. */
+    val watchedAt = mutableListOf<Instant?>()
+
+    override suspend fun markWatched(item: MediaItem, playedAt: Instant?) = record("markWatched:${item.id}") {
+        markWatchedHandler(item)
+        watchedAt += playedAt
+    }
 
     /** Holds each [watchedRule] while open. */
     var ruleGate: CompletableDeferred<Unit>? = null
@@ -202,7 +218,8 @@ open class FakeMediaBackend(
         throw NotScripted("fetchLibraryFolders")
     override suspend fun fetchFolderChildren(folder: MediaItem, libraryId: String?, libraryTitle: String?, onPage: ((List<MediaItem>) -> Unit)?): List<MediaItem> =
         throw NotScripted("fetchFolderChildren")
-    override suspend fun fetchItemWithOnDeck(id: String, onItemReady: ((MediaItem) -> Unit)?): ItemWithOnDeck = throw NotScripted("fetchItemWithOnDeck")
+    override suspend fun fetchItemWithOnDeck(id: String, backgroundRefresh: Boolean, onItemReady: ((MediaItem) -> Unit)?): ItemWithOnDeck =
+        throw NotScripted("fetchItemWithOnDeck")
     override suspend fun fetchExtras(id: String): List<MediaItem> = throw NotScripted("fetchExtras")
     override suspend fun fetchRelatedHubs(id: String, count: Int): List<MediaHub> = throw NotScripted("fetchRelatedHubs")
     override fun thumbnailUrl(path: String?, width: Int?, height: Int?, cover: Boolean): String = path.orEmpty()
@@ -240,12 +257,10 @@ open class FakeMediaBackend(
     override suspend fun fetchAlbumTracks(albumId: String): List<MediaItem> = throw NotScripted("fetchAlbumTracks")
     override suspend fun fetchInstantMix(itemId: String, limit: Int): List<MediaItem> = throw NotScripted("fetchInstantMix")
     override suspend fun fetchLyrics(track: MediaItem): Lyrics? = throw NotScripted("fetchLyrics")
-    var playlistsPage: suspend (playlistType: String, start: Int, size: Int?) -> LibraryPage<MediaPlaylist> = { _, _, _ -> throw NotScripted("fetchPlaylistsPage") }
     override suspend fun fetchPlaylistsPage(playlistType: String, smart: Boolean?, start: Int?, size: Int?): LibraryPage<MediaPlaylist> {
         calls += "fetchPlaylistsPage"
-        return playlistsPage(playlistType, start ?: 0, size)
+        return playlistsPage(playlistType, start ?: 0, size ?: 100)
     }
-    var playlistMetadata: suspend (id: String) -> MediaPlaylist? = { throw NotScripted("fetchPlaylistMetadata") }
     override suspend fun fetchPlaylistMetadata(id: String): MediaPlaylist? = playlistMetadata(id)
     override suspend fun fetchPlaylistPage(id: String, start: Int?, size: Int?): LibraryPage<MediaItem> = throw NotScripted("fetchPlaylistPage")
     override suspend fun createPlaylist(title: String, items: List<MediaItem>): MediaPlaylist? = throw NotScripted("createPlaylist")

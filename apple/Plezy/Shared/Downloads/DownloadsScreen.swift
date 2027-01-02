@@ -46,7 +46,7 @@ struct DownloadsScreen: View {
                     DownloadsTabContent(tab: tab, store: store, app: app) { app.session.openDownloaded(item: $0) }
                 } else {
                     DownloadTreeView(rows: state.tree, empty: state.emptyTree, onToggle: { store.toggle(key: $0) }, onOpen: { app.session.openDownloaded(item: $0) }) { node, action in
-                        store.perform(node: node, action: action)
+                        store.perform(shown: node, action: action)
                     }
                 }
             }
@@ -170,7 +170,7 @@ private struct DownloadsTabContent: View {
                     ForEach(Array(albums.rows.enumerated()), id: \.offset) { _, row in
                         switch onEnum(of: row) {
                         case .album(let album):
-                            AlbumHeader(album: album.album, artwork: album.artworkPath ?? store.artworkOf(item: album.album)) {
+                            AlbumHeader(album: album.album, artwork: album.artworkPath) {
                                 onOpen(album.album)
                             }
                         case .track(let track):
@@ -240,7 +240,7 @@ private struct DownloadsItems: View {
                             }
                         }
                         .padding(.top, 12)
-                        cells(section.items, grid: grid, shape: shape, list: false, density: appearance.libraryDensity)
+                        cells(section.items, grid: grid, shape: shape, list: appearance.viewMode == .list, density: appearance.libraryDensity)
                     }
                 }
                 .padding(.horizontal, sides.leading)
@@ -457,20 +457,24 @@ private struct DownloadsFiltersSheet: View {
         }
     }
 
-    /// Library, which opens its page, its summary beside its title.
+    /// Library, which opens its page, its summary beside its title, both bold while it is set.
     @ViewBuilder
     private func libraryRow(_ filter: MediaFilter) -> some View {
         let state = options.state.value
         let edited = state.doCopy(grouping: state.grouping, sort: state.sort, sortDescending: state.sortDescending, filters: edits.staged)
-        let summary = Text(edited.filterSummary(filter: filter, libraryValues: downloads.state.libraryFilterValues) ?? "")
+        let text = edited.filterSummary(filter: filter, libraryValues: downloads.state.libraryFilterValues)
+        let title = FilterRowText(text: filter.title, set: text != nil)
+        let summary = FilterRowText(text: text ?? "", set: text != nil, alignment: .trailing)
         #if os(macOS)
         // A Mac form draws a button as a push button across the row: plain, with a link's chevron.
         Button { page = filter } label: {
-            LabeledContent(filter.title) {
+            LabeledContent {
                 HStack(spacing: 6) {
                     summary
                     Image(systemName: "chevron.forward").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
                 }
+            } label: {
+                title
             }
             .foregroundStyle(Palette.onBackground)
             .contentShape(Rectangle())
@@ -482,7 +486,7 @@ private struct DownloadsFiltersSheet: View {
             DownloadsLibraryFilterPage(filter: filter, values: downloads.state.libraryFilterValues, staged: $edits.staged)
                 .pageTitle(filter.title)
         } label: {
-            LabeledContent(filter.title) { summary }
+            LabeledContent { summary } label: { title }
         }
         .accessibilityIdentifier("downloads.filters.\(filter.filter)")
         #endif

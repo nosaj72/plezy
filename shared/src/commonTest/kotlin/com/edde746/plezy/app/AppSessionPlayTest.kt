@@ -6,13 +6,19 @@ import com.edde746.plezy.data.LocalData
 import com.edde746.plezy.data.inMemoryDatabase
 import com.edde746.plezy.downloads.ObservedDriver
 import com.edde746.plezy.input.PlayerCommand
+import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.FormFactor
+import com.edde746.plezy.model.MediaItem
+import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.playback.session.PlayRequest
 import com.edde746.plezy.presentation.navigation.Route
+import com.edde746.plezy.presentation.player.SleepSetting
 import com.edde746.plezy.profiles.LocalProfile
 import com.edde746.plezy.profiles.ProfileIdentity
 import com.edde746.plezy.settings.AppSettings
+import dev.edde746.mpv.engine.AudioChannels
+import dev.edde746.mpv.engine.Downmix
 import dev.edde746.mpv.engine.DynamicRange
 import dev.edde746.mpv.engine.VideoInfo
 import kotlinx.coroutines.CompletableDeferred
@@ -54,6 +60,29 @@ class AppSessionPlayTest {
         app.close()
     }
 
+    /** The player's center boost and Settings' are one value: a pick in the player is stored, a change there reaches it. */
+    @Test
+    fun theCenterBoostPickedInThePlayerIsTheSetting() = runTest {
+        val platform = FakeAppPlatform()
+        val graph = testGraph()
+        graph.data.deviceSettings.set(AppSettings.audioChannelLimit, AudioChannels.STEREO)
+        val app = AppSession(graph, platform)
+        app.play(FIRST)
+        runCurrent()
+        val store = assertNotNull(app.player.value).store
+        store.dispatch(PlayerCommand.SetCenterBoost(6))
+        runCurrent()
+        assertEquals(6, graph.data.deviceSettings.value(AppSettings.downmixCenterBoost))
+        val engine = platform.playbacks.single().scripted
+        assertEquals(AudioChannels.STEREO to Downmix(centerBoostDb = 6), engine.mixes.last())
+
+        graph.data.deviceSettings.set(AppSettings.downmixCenterBoost, 3)
+        runCurrent()
+        assertEquals(AudioChannels.STEREO to Downmix(centerBoostDb = 3), engine.mixes.last())
+        assertEquals("3 dB", store.state.value.audioOptions.last().value)
+        app.close()
+    }
+
     @Test
     fun playingAgainEndsTheCurrentPlaybackFirstInReleaseOrder() = runTest {
         val (app, platform) = app()
@@ -79,6 +108,35 @@ class AppSessionPlayTest {
         assertSame(platform.playbacks[1].engine, assertNotNull(app.player.value).engine)
         // Still one player on the stack.
         assertEquals(listOf(Route.Home, Route.Player), app.navigator.backStack.value)
+        app.close()
+    }
+
+    /** The sleep timer goes on over a new playback, replaced or opened after leaving; turned off, it stays off. */
+    @Test
+    fun theSleepTimerStartsAgainWithTheNextPlayback() = runTest {
+        val (app, _) = app()
+        app.play(FIRST)
+        runCurrent()
+        assertNotNull(app.player.value).store.dispatch(PlayerCommand.SetSleepTimer(30))
+        app.play(SECOND)
+        runCurrent()
+        val second = assertNotNull(app.player.value).store
+        assertEquals(SleepSetting(30), second.sleepSetting)
+        assertNotNull(second.state.value.sleepTimer, "it counts down")
+
+        second.dispatch(PlayerCommand.SleepAtEndOfVideo)
+        app.navigator.pop(Route.Player)
+        runCurrent()
+        assertNull(app.player.value)
+        app.play(FIRST)
+        runCurrent()
+        val third = assertNotNull(app.player.value).store
+        assertEquals(SleepSetting(minutes = null), third.sleepSetting)
+
+        third.dispatch(PlayerCommand.CancelSleepTimer)
+        app.play(SECOND)
+        runCurrent()
+        assertNull(assertNotNull(app.player.value).store.sleepSetting)
         app.close()
     }
 
@@ -381,6 +439,26 @@ class AppSessionPlayTest {
         app.close()
     }
 
+    @Test
+    fun aPlayAfterTheClosedPlayerWaitsForItsRoomToLetGoOfIt() = runTest {
+        val (app, platform) = app()
+        val held = Job()
+        app.play(FIRST)
+        runCurrent()
+        app.playbacks.roomRelease = { _, _ -> held }
+        assertNotNull(app.player.value).store.dispatch(PlayerCommand.Close)
+        app.play(SECOND)
+        runCurrent()
+        assertEquals(1, platform.playbacks.size, "two engines never play at once")
+
+        held.complete()
+        runCurrent()
+        assertTrue(platform.playbacks.first().scripted.released)
+        assertEquals(SECOND.url, platform.playbacks.last().scripted.loads.single().url)
+        app.playbacks.roomRelease = null
+        app.close()
+    }
+
     /** A cast that gives up on its player after another play of the same was asked for. */
     @Test
     fun cancellingOnePlayLeavesALaterOneOfTheSameVideoOpening() = runTest {
@@ -565,6 +643,20 @@ class AppSessionPlayTest {
     }
 
     @Test
+    fun aCardPlaysOnFromWhereItWasStoppedSinceItsListWasRead() = runTest {
+        val (app, _) = app()
+        val item = MediaItem("42", BackendKind.PLEX, MediaKind.MOVIE, title = "Film", serverId = "server-1", viewOffsetMs = 60_000)
+        app.servers.watchStates.notifyProgress(item, viewOffset = 1_200_000, isNowWatched = false, serverAcknowledged = true)
+        runCurrent()
+
+        app.mediaActions.play(item)
+        runCurrent()
+
+        assertEquals(1_200_000L, (assertNotNull(app.player.value).request as PlayRequest.Item).item?.viewOffsetMs)
+        app.close()
+    }
+
+    @Test
     fun closingEndsThePlaybackOnceAndForAll() = runTest {
         val (app, platform) = app()
         app.play(FIRST)
@@ -636,10 +728,31 @@ class AppSessionPlayTest {
         runCurrent()
 
         assertEquals("profile-a", app.profiles.active.value?.id)
-        assertEquals(1, app.profileSession.value, "the screens start anew")
+        assertEquals(1, app.profileSession.value.count, "the screens start anew")
         assertSame(active, app.player.value, "the video plays on")
         assertFalse(platform.playbacks.single().scripted.released)
         assertEquals(listOf(Route.Home, Route.Player), app.navigator.backStack.value)
+        app.close()
+    }
+
+    @Test
+    fun aSwitchOnTheSignInStartsEveryScreenButTheSignInsAnew() = runTest {
+        val data = testData()
+        data.profiles.upsert(LocalProfile(id = "profile-a", displayName = "A", createdAt = 0))
+        data.profiles.upsert(LocalProfile(id = "profile-b", displayName = "B", createdAt = 0))
+        ProfileIdentity(data).setActiveProfileId("profile-a")
+        val app = AppSession(testGraph(data), FakeAppPlatform())
+        app.profiles.hydrated.first { it }
+        val released = mutableListOf<Route>()
+        app.navigator.retain(Route.Libraries, "probe", { Any() }) { released += Route.Libraries }
+        app.onboarding.signedOut()
+        app.navigator.retain(Route.SignIn, "probe", { Any() }) { released += Route.SignIn }
+
+        app.profiles.switchProfile(app.profiles.profiles.value.single { it.id == "profile-b" }) { _, _ -> null }
+        app.awaitScreensFor("profile-b")
+
+        assertEquals(listOf<Route>(Route.Libraries), released, "the last profile's libraries go, the sign-in's flow stays")
+        assertEquals(listOf<Route>(Route.SignIn), app.navigator.backStack.value)
         app.close()
     }
 
@@ -656,7 +769,7 @@ class AppSessionPlayTest {
         // restart): opened after the wait, the screen is the new profile's and stays.
         app.profiles.switchProfile(app.profiles.profiles.value.single()) { _, _ -> null }
         app.awaitScreensFor("profile-a")
-        assertEquals(1, app.profileSession.value, "the screens started anew first")
+        assertEquals(1, app.profileSession.value.count, "the screens started anew first")
         app.navigator.navigate(Route.WatchTogether)
         runCurrent()
 

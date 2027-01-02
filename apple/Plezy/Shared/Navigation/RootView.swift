@@ -16,7 +16,11 @@ struct RootView: View {
             case .starting:
                 StartingView(startup: root.startup)
             case .failed(let failed):
-                StartupFailureView(failure: failed.record) { root.root.retry() }
+                StartupFailureView(
+                    failure: failed.record,
+                    onRetry: { root.root.retry() },
+                    onSkipImport: failed.canSkipImport ? { root.root.startWithoutEarlierRelease() } : nil
+                )
             case .main(let main):
                 let app = root.model(for: main.app)
                 SessionShell(app: app)
@@ -37,7 +41,7 @@ struct SessionShell: View {
 
     var body: some View {
         AppShell(app: app)
-            .id(ShellIdentity(app: ObjectIdentifier(app), profileSession: app.profileSession.state.intValue))
+            .id(ShellIdentity(app: ObjectIdentifier(app), profileSession: Int(app.profileSession.state.count)))
     }
 }
 

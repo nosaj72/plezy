@@ -233,7 +233,7 @@ class HomeStore(
         mutableRefreshing.value = true
         scope.launch {
             val outcome = discover.value.refreshNow()
-            if (outcome == DiscoverRefreshOutcome.FAILED) mutableMessage.value = T.errors.unableToLoad(T.discover.title)
+            if (outcome == DiscoverRefreshOutcome.FAILED) mutableMessage.value = T.errors.unableToLoad(T.common.home)
             if (outcome == DiscoverRefreshOutcome.DEGRADED) Log.i(TAG) { "Refresh reached only some servers" }
         }.invokeOnCompletion {
             // Also when Home closed before the pass started: a pull to refresh waits for this.
@@ -274,7 +274,7 @@ class HomeStore(
             continueWatching = continueWatching,
             hubs = if (load == LoadState.CONTENT) playlists + hubs else hubs,
             hubsLoading = data.areHubsLoading && hubs.isEmpty(),
-            error = if (load == LoadState.ERROR) data.error ?: T.errors.unableToLoad(T.discover.title) else null,
+            error = if (load == LoadState.ERROR) data.error ?: T.errors.unableToLoad(T.common.home) else null,
             failedServers = failedServers,
             retrying = failedServers != null && (data.isLoading || data.areHubsLoading),
             message = message,

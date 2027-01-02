@@ -11,6 +11,7 @@ import com.edde746.plezy.presentation.navigation.PlezyNavigator
 import com.edde746.plezy.presentation.navigation.Route
 import com.edde746.plezy.profiles.BootRoute
 import com.edde746.plezy.profiles.LocalProfile
+import com.edde746.plezy.profiles.local
 import com.edde746.plezy.profiles.MediaBrowserAddResult
 import com.edde746.plezy.profiles.ProfileConnection
 import com.edde746.plezy.profiles.ProfileHarness
@@ -20,10 +21,15 @@ import com.edde746.plezy.profiles.plexAccount
 import com.edde746.plezy.profiles.profileTest
 import com.edde746.plezy.profiles.resources
 import com.edde746.plezy.profiles.serverJson
+import com.edde746.plezy.profiles.mediaBrowser
+import com.edde746.plezy.secrets.LockedKeyring
+import com.edde746.plezy.backend.localizedErrorReason
 import com.edde746.plezy.strings.T
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.network.sockets.ConnectTimeoutException
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -58,19 +64,30 @@ private class FakeHost(override val tv: Boolean = false, private val opens: Set<
     override fun open(route: Route) {
         opened += route
     }
+    val left = mutableListOf<Route>()
+    var signedOuts = 0
     override fun back() {
         backs++
+    }
+    override fun replace(from: Route, route: Route) {
+        left += from
+        opened += route
+    }
+    override fun leave(from: Route) {
+        left += from
     }
     override suspend fun connectionAdded(from: Route, pickProfile: Boolean) {
         added += from to pickProfile
     }
     override suspend fun profileChosen(from: Route) = Unit
     override fun leavePicker(from: Route) = Unit
-    override fun signedOut() = Unit
+    override fun signedOut() {
+        signedOuts++
+    }
     override fun pickRequired() = Unit
     override suspend fun pickProfile(): Boolean = pickAnswer.also { picks++ }
     override suspend fun borrowInto(profileId: String): Boolean = borrowAnswer.also { borrows += profileId }
-    override fun openUrl(url: String, mode: BrowserMode): Boolean {
+    override suspend fun openUrl(url: String, mode: BrowserMode): Boolean {
         urls += mode to url
         return mode in opens
     }
@@ -271,6 +288,54 @@ class SignInStoreTest {
     }
 
     @Test
+    fun `a server plex tv lists without an address says so and other malformed ones fail to load`() = profileTest { h ->
+        var accessToken = """"accessToken":"t","""
+        h.plexTv = { req ->
+            val path = req.url.encodedPath
+            when {
+                path.endsWith("/pins") -> jsonResponse("""{"id":1,"code":"abc"}""", 201)
+                path.endsWith("/pins/1") -> jsonResponse("""{"authToken":"tok"}""")
+                path.endsWith("/resources") ->
+                    jsonResponse("""[{"provides":"server","name":"Home","clientIdentifier":"srv",$accessToken"connections":[]}]""")
+                else -> jsonResponse("{}")
+            }
+        }
+        val host = FakeHost()
+        val first = SignInStore(h.services, host, recoveryRequired = false, backgroundScope).plex
+        val added = AddPlexAccountStore(Route.AddPlexAccount(null), h.services, host, backgroundScope).plex
+        runCurrent()
+        for (plex in listOf(first, added)) {
+            plex.startBrowser()
+            advanceTimeBy(5_000)
+            assertEquals(T.serverSelection.noServerAddress, plex.state.value.error)
+        }
+
+        accessToken = ""
+        first.startBrowser()
+        advanceTimeBy(5_000)
+        assertEquals(T.serverSelection.failedToLoadServers(T.errors.reasonUnexpected), first.state.value.error)
+        assertTrue(host.added.isEmpty())
+    }
+
+    /** The sign-in [com.edde746.plezy.app.RootSession.signInAgain] opens has stored sign-ins under it. */
+    @Test
+    fun `a locked keyring keeps the first sign in from asking plex tv`() {
+        val keyring = LockedKeyring()
+        profileTest(keyring) { h ->
+            h.store(jellyfin())
+            keyring.locked = true
+            val store = SignInStore(h.services, FakeHost(), recoveryRequired = false, backgroundScope)
+            runCurrent()
+
+            store.plex.startBrowser()
+            advanceTimeBy(5_000)
+
+            assertEquals(emptyList(), h.requests)
+            assertEquals(PlexPinPhase.IDLE, store.plex.state.value.phase)
+        }
+    }
+
+    @Test
     fun `Jellyfin and Emby open the server form for the device`() = profileTest { h ->
         val host = FakeHost()
         SignInStore(h.services, host, recoveryRequired = false, backgroundScope).connect(MediaBrowserDialect.EMBY)
@@ -330,6 +395,27 @@ class AddMediaBrowserStoreTest {
     }
 
     @Test
+    fun `an address answering only without encryption is filled in and used once the user continues`() = profileTest { h ->
+        h.server(quickConnect = false)
+        val answer = h.jellyfinServer
+        h.jellyfinServer = { req -> if (req.url.protocol.name == "https") respond("<html></html>") else answer(req) }
+        val store = h.store(FakeHost())
+        advanceTimeBy(5_000)
+        store.setUrls("192.168.1.10:8096")
+
+        store.findServer()
+        advanceTimeBy(20_000)
+        assertEquals("http://192.168.1.10:8096", store.state.value.urls)
+        assertEquals(T.addServer.onlyUnencrypted(url = "http://192.168.1.10:8096"), store.state.value.error)
+        assertNull(store.state.value.server)
+
+        store.findServer()
+        advanceTimeBy(20_000)
+        assertEquals(FoundServer("Home", "Jellyfin 10.10.7"), store.state.value.server)
+        assertNull(store.state.value.error)
+    }
+
+    @Test
     fun `signing in again probes the expired server at once and focuses the password`() = profileTest { h ->
         h.server(quickConnect = false)
         val route = Route.AddMediaBrowser(MediaBrowserDialect.JELLYFIN, null, url = "http://192.168.1.10:8096", username = "maestro")
@@ -343,6 +429,23 @@ class AddMediaBrowserStoreTest {
         assertEquals(0, state.focusUsername)
         assertFalse(state.discovering)
         assertTrue(state.localServers.isEmpty())
+    }
+
+    @Test
+    fun `on TV Quick Connect waits for the user at a plain address nobody typed`() = profileTest { h ->
+        h.server(quickConnect = true)
+        val answer = h.jellyfinServer
+        h.jellyfinServer = { req -> if (req.url.protocol.name == "https") throw ConnectTimeoutException("down") else answer(req) }
+        val store = h.store(FakeHost(tv = true))
+        store.setUrls("192.168.1.10")
+
+        store.findServer()
+        advanceTimeBy(20_000)
+
+        assertEquals("http://192.168.1.10:8096", store.state.value.urls)
+        assertTrue(store.state.value.quickConnectAvailable)
+        assertNull(store.state.value.quickConnectCode)
+        assertEquals(1, store.state.value.focusUsername)
     }
 
     @Test
@@ -391,6 +494,54 @@ class AddMediaBrowserStoreTest {
         assertEquals(listOf<Pair<Route, Boolean>>(Route.AddMediaBrowser(MediaBrowserDialect.JELLYFIN, null) to false), host.added)
         assertEquals("maestro", h.services.active.value?.displayName)
         assertIs<LocalProfile>(h.services.active.value)
+    }
+
+    @Test
+    fun `a sign in finished after another profile took over adds the server to the profile it began as`() = profileTest { h ->
+        h.server(quickConnect = false)
+        for (id in listOf("local-b", "local-a")) h.data.profiles.upsert(local(id))
+        h.identity.setActiveProfileId("local-a")
+        h.startAndSettle()
+        val store = h.store(FakeHost())
+        store.setUrls("http://192.168.1.10:8096")
+        store.findServer()
+        advanceTimeBy(5_000)
+
+        h.services.switchProfile(h.services.profiles.value.single { it.id == "local-b" }, h.pinPrompt)
+        store.setUsername("maestro")
+        store.signIn()
+        advanceTimeBy(5_000)
+
+        assertEquals("local-b", h.services.active.value?.id)
+        assertEquals(1, h.bindings.listForProfile("local-a").size)
+        assertTrue(h.bindings.listForProfile("local-b").isEmpty())
+    }
+
+    /** The server drops the device's stored token as it signs in, and the new one couldn't be kept. */
+    @Test
+    fun `a keyring locked before the sign in sends the server nothing`() {
+        val keyring = LockedKeyring()
+        profileTest(keyring) { h ->
+            h.server(quickConnect = false)
+            val asked = mutableListOf<String>()
+            val answer = h.jellyfinServer
+            h.jellyfinServer = { req -> asked += req.url.encodedPath; answer(req) }
+            h.store(jellyfin())
+            val store = h.store(FakeHost())
+            store.setUrls("http://192.168.1.10:8096")
+            store.findServer()
+            advanceTimeBy(5_000)
+            keyring.locked = true
+            keyring.hides = true
+            asked.clear()
+
+            store.setUsername("maestro")
+            store.signIn()
+            advanceTimeBy(5_000)
+
+            assertEquals(emptyList(), asked)
+            assertEquals(T.addServer.signInFailed(localizedErrorReason(IllegalStateException())), store.state.value.error)
+        }
     }
 
     @Test
@@ -603,6 +754,65 @@ class OnboardingNavigationTest {
     }
 
     @Test
+    fun `a deleted profiles page leaving after the sign in took its stack leaves the sign in`() = runTest {
+        val navigator = PlezyNavigator(Route.Settings)
+        val onboarding = onboarding(navigator)
+        navigator.navigate(Route.ProfileDetail("p"))
+
+        onboarding.signedOut()
+        onboarding.leave(Route.ProfileDetail("p"))
+
+        assertEquals(listOf<Route>(Route.SignIn), navigator.backStack.value)
+
+        navigator.replaceStack(listOf(Route.Settings, Route.ProfileDetail("p"), Route.AddConnection("p")))
+        onboarding.leave(Route.ProfileDetail("p"))
+        assertEquals(listOf<Route>(Route.Settings), navigator.backStack.value)
+    }
+
+    @Test
+    fun `back on the picker a return asked for leaves the app and the pick goes on`() = runTest {
+        val navigator = PlezyNavigator(Route.Home)
+        val exits = mutableListOf<Unit>()
+        val onboarding = onboarding(navigator, exits)
+        val picker = Route.ProfilePicker(required = true, covers = true)
+        val picked = async { onboarding.pickProfileOnReturn() }
+        runCurrent()
+
+        onboarding.leavePicker(picker)
+        runCurrent()
+        assertEquals(1, exits.size)
+        assertFalse(picked.isCompleted)
+        assertEquals(listOf(Route.Home, picker), navigator.backStack.value)
+
+        onboarding.profileChosen(picker)
+        assertTrue(picked.await())
+        assertEquals(listOf<Route>(Route.Home), navigator.backStack.value)
+    }
+
+    @Test
+    fun `a connection added under the picker a return asked for closes its flow and leaves the picker`() = runTest {
+        val navigator = PlezyNavigator(Route.Settings)
+        val onboarding = onboarding(navigator)
+        navigator.navigate(Route.AddConnection("p"))
+        navigator.navigate(Route.AddPlexAccount("p"))
+        val picker = Route.ProfilePicker(required = true, covers = true)
+        val picked = async { onboarding.pickProfileOnReturn() }
+        runCurrent()
+
+        onboarding.connectionAdded(Route.AddPlexAccount("p"), pickProfile = false)
+        runCurrent()
+        assertEquals(listOf(Route.Settings, picker), navigator.backStack.value)
+        assertFalse(picked.isCompleted)
+
+        onboarding.open(Route.AddProfile)
+        onboarding.open(Route.AddConnection("q"))
+        onboarding.connectionAdded(Route.AddConnection("q"), pickProfile = false)
+        assertEquals(listOf(Route.Settings, picker), navigator.backStack.value)
+        onboarding.profileChosen(picker)
+        assertTrue(picked.await())
+    }
+
+    @Test
     fun `the stacks own back off the picker a pick waits for declines the pick`() = runTest {
         val navigator = PlezyNavigator(Route.Settings)
         val onboarding = onboarding(navigator)
@@ -633,6 +843,51 @@ class ReconnectRuleTest {
 
 class ProfilePickerStoreTest {
     @Test
+    fun `a keyring locked meanwhile leaves the profiles as they were and their actions change nothing`() {
+        for (hides in listOf(false, true)) {
+            val keyring = LockedKeyring()
+            profileTest(keyring) { h ->
+                h.services.start()
+                h.services.addMediaBrowserConnection(jellyfin())
+                h.store(plexAccount())
+                val id = h.services.active.value!!.id
+                h.bindings.upsert(ProfileConnection(id, "plex.account", "t", "home-user"))
+                val kids = h.services.createLocalProfile("Kids")
+                h.services.addMediaBrowserConnection(jellyfin(userId = "user-b"), targetProfile = kids)
+                fun picker() = ProfilePickerStore(Route.ProfilePicker(required = false), h.services, h.removal, h.connections, h.bindings, PinPrompter(), FakeHost(), backgroundScope)
+                picker()
+                advanceTimeBy(5_000)
+                keyring.locked = true
+                keyring.hides = hides
+
+                val picker = picker()
+                val detail = ProfileDetailStore(Route.ProfileDetail(id), h.services, h.removal, h.connections, h.bindings, PinPrompter(), FakeHost(), backgroundScope)
+                advanceTimeBy(5_000)
+
+                assertEquals("User user-a", detail.state.value.name)
+                assertEquals(listOf("User user-a · Jellyfin", "Owner"), detail.state.value.connections.map { it.label })
+                assertEquals(listOf(2, 1), picker.state.value.tiles.sortedByDescending { it.chips.size }.map { it.chips.size })
+
+                detail.remove("plex.account")
+                detail.confirm()
+                advanceTimeBy(5_000)
+                assertEquals(T.profiles.removeConnectionFailed("Owner"), detail.state.value.message)
+
+                picker.select(kids.id)
+                advanceTimeBy(5_000)
+                assertEquals(id, h.services.active.value?.id)
+                assertEquals(T.errors.failedToSwitchProfile("Kids"), picker.state.value.message)
+                assertEquals(listOf("jf-machine/user-a", "plex.account"), h.bindings.bindingsForProfile(id).map { it.connectionId })
+
+                // One that left the database meanwhile leaves the screen too.
+                h.connections.remove("plex.account")
+                advanceTimeBy(5_000)
+                assertEquals(listOf("User user-a · Jellyfin"), detail.state.value.connections.map { it.label })
+            }
+        }
+    }
+
+    @Test
     fun `a profile shows its users picture and initials without one`() = profileTest { h ->
         h.services.start()
         val withPicture = jellyfin().copy(primaryImageTag = "abc")
@@ -655,7 +910,7 @@ class ProfilePickerStoreTest {
     }
 
     @Test
-    fun `a PIN protected profile switches once its PIN is right and shows switching only after that`() = profileTest { h ->
+    fun `a PIN protected profile switches once its PIN is right and only then`() = profileTest { h ->
         h.services.start()
         h.store(jellyfin())
         val result = h.services.addMediaBrowserConnection(jellyfin())
@@ -673,17 +928,17 @@ class ProfilePickerStoreTest {
 
         store.select(kids.id)
         runCurrent()
-        assertFalse(store.state.value.switching, "nothing covers the PIN pad")
+        assertFalse(h.services.switching.value, "no switch while the PIN pad shows")
         pins.submit("0000")
         runCurrent()
         assertEquals(T.profiles.incorrectPinTryAgain, pins.request.value?.error)
-        assertFalse(store.state.value.switching, "nothing covers the PIN pad asked again")
+        assertFalse(h.services.switching.value, "no switch while the PIN pad shows again")
         pins.submit("1234")
         advanceTimeBy(1_000)
-        assertTrue(store.state.value.switching)
+        assertTrue(h.services.switching.value)
         advanceTimeBy(5_000)
         assertEquals(kids.id, h.services.active.first()?.id)
-        assertFalse(store.state.value.switching)
+        assertFalse(h.services.switching.value)
     }
 
     @Test
@@ -705,25 +960,6 @@ class ProfilePickerStoreTest {
         assertEquals(guest.id, h.services.active.first()?.id)
         assertEquals(guest.id, h.services.profiles.value.first().id, "the profiles list the one used last first")
         assertEquals(before, store.state.value.tiles.map { it.id })
-    }
-
-    @Test
-    fun `a switch another screen started shows no switching on the picker`() = profileTest { h ->
-        h.services.start()
-        h.store(jellyfin())
-        h.services.addMediaBrowserConnection(jellyfin())
-        val guest = h.services.createLocalProfile("Guest")
-        h.services.addMediaBrowserConnection(jellyfin(userId = "user-b"), targetProfile = guest)
-        val store = ProfilePickerStore(Route.ProfilePicker(required = false), h.services, h.removal, h.connections, h.bindings, PinPrompter(), FakeHost(), backgroundScope)
-        advanceTimeBy(5_000)
-        h.mediaBrowser.healthDelay[jellyfin(userId = "user-b").id] = 2.seconds
-
-        val switch = async { h.services.switchProfile(guest, h.pinPrompt) }
-        advanceTimeBy(1_000)
-
-        assertTrue(h.services.switching.value)
-        assertFalse(store.state.value.switching)
-        switch.await()
     }
 
     @Test
@@ -800,6 +1036,43 @@ class AddPlexAccountStoreTest {
     }
 
     @Test
+    fun `a keyring locked before the Plex sign in asks plex tv for nothing`() {
+        val keyring = LockedKeyring()
+        profileTest(keyring) { h ->
+            h.plexTvSignsInAnn()
+            h.store(jellyfin())
+            val store = AddPlexAccountStore(Route.AddPlexAccount(null), h.services, FakeHost(), backgroundScope)
+            runCurrent()
+            keyring.locked = true
+            keyring.hides = true
+
+            store.plex.startBrowser()
+            advanceTimeBy(5_000)
+
+            assertEquals(emptyList(), h.requests)
+            assertEquals(PlexPinPhase.IDLE, store.plex.state.value.phase)
+        }
+    }
+
+    @Test
+    fun `a declined attach keeps a stored account one of whose tokens is gone`() = profileTest { h ->
+        h.plexTvSignsInAnn()
+        val first = AddPlexAccountStore(Route.AddPlexAccount(null), h.services, FakeHost(), backgroundScope)
+        runCurrent()
+        first.plex.startBrowser()
+        advanceTimeBy(5_000)
+        val before = h.plexAccounts()
+        h.secrets.delete(h.secrets.entries.keys.single { ".server." in it })
+
+        val store = AddPlexAccountStore(Route.AddPlexAccount("local-kids"), h.services, FakeHost().apply { borrowAnswer = false }, backgroundScope)
+        runCurrent()
+        store.plex.startBrowser()
+        advanceTimeBy(5_000)
+
+        assertEquals(before, h.plexAccounts())
+    }
+
+    @Test
     fun `a declined attach keeps an account that was signed in before`() = profileTest { h ->
         h.plexTvSignsInAnn()
         val first = AddPlexAccountStore(Route.AddPlexAccount(null), h.services, FakeHost(), backgroundScope)
@@ -837,6 +1110,26 @@ class AddPlexAccountStoreTest {
 
 class EditConnectionStoreTest {
     @Test
+    fun `a token the keyring keeps back is never saved over`() {
+        val keyring = LockedKeyring()
+        profileTest(keyring) { h ->
+            h.store(jellyfin())
+            keyring.locked = true
+            keyring.hides = true
+            val http = FakeHttp(this) { jsonResponse("""{"Id":"jf-machine","ServerName":"Jellyfin","Version":"10.10.7","ProductName":"Jellyfin Server"}""") }
+            val store = EditConnectionStore(Route.EditConnection(jellyfin().id), h.services, h.connections, http.client, FakeHost(), backgroundScope)
+            runCurrent()
+
+            store.setUrls("https://away.example.com")
+            store.save()
+            advanceTimeBy(30_000)
+
+            keyring.locked = false
+            assertEquals("jf-token-user-a", h.connections.get(jellyfin().id)?.mediaBrowser()?.accessToken)
+        }
+    }
+
+    @Test
     fun `a second save while one runs is refused and the screen closes once`() = profileTest { h ->
         h.store(jellyfin())
         val probe = CompletableDeferred<Unit>()
@@ -861,6 +1154,36 @@ class EditConnectionStoreTest {
         probe.complete(Unit)
         advanceTimeBy(30_000)
 
+        assertEquals(1, host.backs)
+    }
+
+    @Test
+    fun `a plain address nobody typed is stored only after a second save`() = profileTest { h ->
+        h.store(jellyfin())
+        val http = FakeHttp(this) { req ->
+            when {
+                req.url.protocol.name == "https" -> throw ConnectTimeoutException("down")
+                req.url.encodedPath == "/System/Info/Public" ->
+                    jsonResponse("""{"Id":"jf-machine","ServerName":"Jellyfin","Version":"10.10.7","ProductName":"Jellyfin Server"}""")
+                else -> respond("", HttpStatusCode.NotFound)
+            }
+        }
+        val host = FakeHost()
+        val store = EditConnectionStore(Route.EditConnection(jellyfin().id), h.services, h.connections, http.client, host, backgroundScope)
+        runCurrent()
+        val before = h.connections.get(jellyfin().id)
+        store.setUrls("https://away.example.com\nnas.lan")
+
+        store.save()
+        advanceTimeBy(60_000)
+        assertEquals(0, host.backs)
+        assertEquals(before, h.connections.get(jellyfin().id))
+        assertEquals("https://away.example.com\nhttp://nas.lan:8096", store.state.value.urls)
+        assertEquals(T.addServer.onlyUnencrypted(url = "http://nas.lan:8096"), store.state.value.error)
+        assertFalse(store.state.value.busy)
+
+        store.save()
+        advanceTimeBy(60_000)
         assertEquals(1, host.backs)
     }
 }
@@ -941,6 +1264,28 @@ class ProfileDetailStoreTest {
 
         assertEquals(listOf("release ${kids.id} srv-1"), h.downloads.calls)
         assertNull(h.connections.get("plex.account"))
+    }
+
+    @Test
+    fun `deleting the last profile goes to the sign in though its own page closed meanwhile`() = profileTest { h ->
+        h.services.start()
+        val kids = h.services.createLocalProfile("Kids")
+        val host = FakeHost()
+        val route = Route.ProfileDetail(kids.id)
+        // As on the main thread, a press runs at once.
+        val scope = CoroutineScope(backgroundScope.coroutineContext + UnconfinedTestDispatcher(testScheduler))
+        val store = ProfileDetailStore(route, h.services, h.removal, h.connections, h.bindings, PinPrompter(), host, scope)
+        advanceTimeBy(5_000)
+
+        store.delete()
+        store.confirm()
+        store.close()
+        advanceTimeBy(5_000)
+
+        assertTrue(h.data.profiles.list().isEmpty())
+        assertEquals(1, host.signedOuts)
+        assertEquals(listOf<Route>(route), host.left)
+        assertEquals(0, host.backs)
     }
 
     @Test

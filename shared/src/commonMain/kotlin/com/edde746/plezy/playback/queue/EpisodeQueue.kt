@@ -9,6 +9,7 @@ import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.SpecialsOrdering
+import com.edde746.plezy.model.buildGlobalKey
 import com.edde746.plezy.model.formatQueueItemSubtitle
 import com.edde746.plezy.model.nextEpisodeSkippingSameFile
 import com.edde746.plezy.model.previousEpisodeSkippingSameFile
@@ -57,12 +58,13 @@ fun shouldRestartBeforePreviousItem(positionSeconds: Double): Boolean = position
  * on Plex, and for Jellyfin and Emby episodes, the series' episodes from
  * [com.edde746.plezy.backend.MediaBackend.fetchClientSideEpisodeQueue] become a local queue anchored at the episode, or
  * starting at it where the server's own client starts its queue there ([JellyfinClient.seriesQueueStartsAtEpisode]).
- * Series lists are cached for the last [SERIES_CACHE_CAPACITY] series.
+ * Series lists are cached for the last [SERIES_CACHE_CAPACITY] series, until the next player opens.
  */
 class EpisodeQueue(
     private val playbackState: PlaybackStateStore,
     private val servers: OnlineServers,
 ) {
+    /** Series' episodes by the series' global key. */
     private val seriesEpisodes = LinkedHashMap<String, List<MediaItem>>()
     private var primedKey: String? = null
 
@@ -127,10 +129,62 @@ class EpisodeQueue(
 
     /**
      * The player opened [item]: the queue's cursor moves to it when the queue holds it; otherwise the queue is cleared
-     * (continue watching, an episode opened directly), so next and previous don't walk a queue the item isn't in.
+     * (continue watching, an episode opened directly), so next and previous don't walk a queue the item isn't in. The
+     * series are read anew: one may have an episode more by now.
      */
     fun onPlayerOpened(item: MediaItem) {
+        seriesEpisodes.clear()
         if (playbackState.isItemInActiveQueue(item)) playbackState.setCurrentItem(item) else playbackState.clearShuffle()
+    }
+
+    /** Whether [loadAdjacent] may find something before or after [item]: an episode, or an item the queue holds. */
+    fun mayHaveAdjacent(item: MediaItem): Boolean = item.kind == MediaKind.EPISODE || playbackState.isItemInActiveQueue(item)
+
+    /**
+     * Whether [item]'s show has episodes besides it, for an episode with nothing before or after it in its queue: a queue
+     * that starts at the episode played has neither at the show's last one. From the series' list where the queue was
+     * built from it, else asked of the server; true when it can't say.
+     */
+    suspend fun showHasOthers(item: MediaItem): Boolean {
+        val serverId = ServerId.tryParse(item.serverId)
+        val seriesId = item.grandparentId
+        if (serverId == null || seriesId == null) return false
+        cachedSeries(buildGlobalKey(serverId, seriesId))?.let { return it.size > 1 }
+        return try {
+            val client = servers.client(serverId) ?: return true
+            val page = client.fetchPlayableDescendantsPage(seriesId, start = 0, size = 2)
+            page.totalCount != 1 || page.items.singleOrNull()?.id != item.id
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, e) { "Could not tell whether the show has other episodes" }
+            true
+        }
+    }
+
+    /**
+     * Whether the show may have an episode before [item] that its queue, with none before it, leaves out: the queue is the
+     * show's own, in order, and [item] isn't first among its episodes, where already read. Not Plex's queue by air date,
+     * which holds the whole show. Asks no server.
+     */
+    fun mayHaveEarlier(item: MediaItem): Boolean {
+        val serverId = ServerId.tryParse(item.serverId) ?: return false
+        val seriesId = item.grandparentId ?: return false
+        if (item.kind != MediaKind.EPISODE || playbackState.isShuffleActive || playbackState.shuffleContextKey != seriesId) return false
+        if ((servers.client(serverId) as? PlexClient)?.environment?.specialsOrdering() == SpecialsOrdering.AIR_DATE) return false
+        return cachedSeries(buildGlobalKey(serverId, seriesId))?.let { it.firstOrNull()?.id != item.id } ?: true
+    }
+
+    /**
+     * The episode before [item] in its show's order ([playedPartId] as in [loadAdjacent]); null with none, or when the
+     * show's episodes can't be read.
+     */
+    suspend fun earlierEpisode(item: MediaItem, playedPartId: String? = null): MediaItem? {
+        val serverId = ServerId.tryParse(item.serverId) ?: return null
+        val seriesId = item.grandparentId ?: return null
+        val episodes = seriesOf(serverId, seriesId) ?: return null
+        val index = episodes.indexOfFirst { it.id == item.id }
+        return if (index < 0) null else previousEpisodeSkippingSameFile(episodes, index, playedPartId)
     }
 
     /** The player moved on to [item] (next, previous, a queue entry): the queue's cursor follows when it holds it. */
@@ -205,19 +259,7 @@ class EpisodeQueue(
         val activeKey = playbackState.shuffleContextKey
         if (playbackState.isQueueActive && activeKey != null && activeKey != seriesId) return QueueHold.FAILED
         val client = servers.client(serverId) ?: return QueueHold.FAILED
-        val episodes = cachedSeries(seriesId) ?: run {
-            val fetched = try {
-                client.fetchClientSideEpisodeQueue(seriesId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, e) { "Could not fetch the series' episodes for its queue" }
-                return QueueHold.FAILED
-            }
-            if (fetched.isNullOrEmpty()) return QueueHold.FAILED
-            cacheSeries(seriesId, fetched)
-            fetched
-        }
+        val episodes = seriesOf(serverId, seriesId) ?: return QueueHold.FAILED
         val anchor = episodes.indexOfFirst { it.id == item.id }
         if (anchor < 0) return QueueHold.FAILED
         val fromEpisode = (client as? JellyfinClient)?.seriesQueueStartsAtEpisode(showPlay) == true
@@ -226,11 +268,28 @@ class EpisodeQueue(
         return QueueHold.ACTIVE
     }
 
-    private fun cachedSeries(seriesId: String): List<MediaItem>? = seriesEpisodes.remove(seriesId)?.also { seriesEpisodes[seriesId] = it }
+    /** The series' episodes in playback order, read once until the next player opens; null when they can't be read. */
+    private suspend fun seriesOf(serverId: ServerId, seriesId: String): List<MediaItem>? {
+        val seriesKey = buildGlobalKey(serverId, seriesId)
+        cachedSeries(seriesKey)?.let { return it }
+        val fetched = try {
+            servers.client(serverId)?.fetchClientSideEpisodeQueue(seriesId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, e) { "Could not fetch the series' episodes" }
+            null
+        }
+        if (fetched.isNullOrEmpty()) return null
+        cacheSeries(seriesKey, fetched)
+        return fetched
+    }
 
-    private fun cacheSeries(seriesId: String, episodes: List<MediaItem>) {
-        seriesEpisodes.remove(seriesId)
-        seriesEpisodes[seriesId] = episodes
+    private fun cachedSeries(seriesKey: String): List<MediaItem>? = seriesEpisodes.remove(seriesKey)?.also { seriesEpisodes[seriesKey] = it }
+
+    private fun cacheSeries(seriesKey: String, episodes: List<MediaItem>) {
+        seriesEpisodes.remove(seriesKey)
+        seriesEpisodes[seriesKey] = episodes
         while (seriesEpisodes.size > SERIES_CACHE_CAPACITY) seriesEpisodes.remove(seriesEpisodes.keys.first())
     }
 

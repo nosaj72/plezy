@@ -3,6 +3,8 @@ package com.edde746.plezy.plex.tv
 import com.edde746.plezy.backend.MediaServerAuthException
 import com.edde746.plezy.backend.MediaServerHttpException
 import com.edde746.plezy.backend.MediaServerPinExpiredException
+import com.edde746.plezy.log.Log
+import com.edde746.plezy.log.LogRedaction
 import com.edde746.plezy.playback.resolve.FakeHttp
 import io.ktor.client.engine.mock.MockRequestHandleScope
 import io.ktor.client.engine.mock.respond
@@ -57,6 +59,21 @@ private fun serverJson(
 
 class PlexAuthServiceTest {
     @Test
+    fun `the tokens of an account and its Home user never reach the log`() = runTest {
+        LogRedaction.clear()
+        val (auth, _) = authWith { request ->
+            jsonResponse(if (request.url.encodedPath.endsWith("/switch")) """{"authToken":"home-user-token"}""" else "[${serverJson()}]")
+        }
+        try {
+            auth.fetchServers("account-token")
+            auth.switchToUser("uuid-1", "account-token")
+            assertEquals("… …", LogRedaction.redactLiterals("account-token home-user-token"))
+        } finally {
+            LogRedaction.clear()
+        }
+    }
+
+    @Test
     fun `fetchServers retries resources through plex tv after clients host transport failure`() = runTest {
         val (auth, http) = authWith { request ->
             if (request.url.host == "clients.plex.tv") throw IOException("DNS failed")
@@ -94,6 +111,47 @@ class PlexAuthServiceTest {
         assertEquals(emptyList(), auth.fetchServers("token"))
     }
 
+    private fun entry(connections: String, accessToken: String? = "secret-token") =
+        """{"provides":"server","name":"Secret Name","clientIdentifier":"secret-id",""" +
+            """${accessToken?.let { "\"accessToken\":\"$it\"," }.orEmpty()}"connections":$connections}"""
+
+    private val invalidConnections = """[{"protocol":"https","address":"203.0.113.9","port":32400},{"address":"203.0.113.9"}]"""
+
+    @Test
+    fun `servers without a usable connection are told apart from other malformed ones`() = runTest {
+        var body = ""
+        val (auth, _) = authWith { jsonResponse(body) }
+
+        val malformed = entry("[]", accessToken = null)
+        for (servers in listOf(entry("[]"), entry("null"), entry(invalidConnections), "$malformed,${entry("[]")}")) {
+            body = "[$servers]"
+            assertFailsWith<PlexNoServerAddressException>(servers) { auth.fetchServers("token") }
+        }
+
+        body = "[$malformed]"
+        assertFailsWith<PlexServerParsingException> { auth.fetchServers("token") }
+
+        body = "[${entry("[]")},${serverJson()}]"
+        assertEquals(listOf("srv-1"), auth.fetchServers("token").map { it.clientIdentifier })
+    }
+
+    @Test
+    fun `a skipped server is logged by its missing fields and connection counts alone`() = runTest {
+        // Another test's one-letter token would be cut out of the line.
+        LogRedaction.clear()
+        val logs = mutableListOf<String>()
+        val sink = Log.sink
+        Log.sink = Log.Sink { _, _, message, error -> logs += message + error.orEmpty() }
+        try {
+            val (auth, _) = authWith { jsonResponse("[${entry(invalidConnections, accessToken = null)},${serverJson()}]") }
+            auth.fetchServers("token")
+        } finally {
+            Log.sink = sink
+            LogRedaction.clear()
+        }
+        assertEquals(listOf("Skipping a malformed Plex server: missing accessToken, connections (2 connections listed, 2 dropped)"), logs)
+    }
+
     @Test
     fun `pollPinUntilClaimed retries a transient transport failure while sign in completes`() = runTest {
         var pollCount = 0
@@ -107,6 +165,14 @@ class PlexAuthServiceTest {
 
         assertEquals("claimed-token", token)
         assertEquals(2, pollCount)
+    }
+
+    @Test
+    fun `pollPinUntilClaimed keeps asking a busy or failing plex tv`() = runTest {
+        val answers = ArrayDeque(listOf(429, 503))
+        val (auth, _) = authWith { answers.removeFirstOrNull()?.let { jsonResponse("{}", status = it) } ?: jsonResponse("""{"authToken":"claimed-token"}""") }
+
+        assertEquals("claimed-token", auth.pollPinUntilClaimed(1))
     }
 
     @Test

@@ -107,8 +107,8 @@ interface MediaBackend {
     val liveTv: LiveTvSupport
 
     /**
-     * The committed authentication session. Compare by identity: an effective credential or profile change installs a
-     * new object; failed and no-op updates keep it.
+     * The committed authentication session. Compare by identity: an effective credential change installs a new object;
+     * failed and no-op updates keep it.
      */
     val authenticationSessionId: Any
 
@@ -183,15 +183,22 @@ interface MediaBackend {
 
     /**
      * The item; null on an online 404 or an unparseable 200. Other statuses throw. Cached metadata only while offline or
-     * after a transient transport failure.
+     * after a transient transport failure; with [cached] false that failure throws.
      */
-    suspend fun fetchItem(id: String): MediaItem?
+    suspend fun fetchItem(id: String, cached: Boolean = true): MediaItem?
+
+    /** The items of [ids] from one request, in no particular order; one the server doesn't have is left out. Failures throw. */
+    suspend fun fetchItems(ids: List<String>): List<MediaItem>
+
 
     /**
      * The item and its on-deck episode. [onItemReady] may paint early: called only strictly before the whole lookup
-     * settles, never for a null item.
+     * settles, never for a null item. [backgroundRefresh] is the detail page's own load, which shows at once: a server
+     * that refreshes an item from its folder or analyses its files again before answering (Plex, after a new sidecar
+     * subtitle or artwork, or an update of the server) does that after answering instead, so what it finds shows on the
+     * next load. The item still comes whole (durations, versions, streams). Every other read waits as the server does.
      */
-    suspend fun fetchItemWithOnDeck(id: String, onItemReady: ((MediaItem) -> Unit)? = null): ItemWithOnDeck
+    suspend fun fetchItemWithOnDeck(id: String, backgroundRefresh: Boolean = false, onItemReady: ((MediaItem) -> Unit)? = null): ItemWithOnDeck
 
     /** Playable extras (trailers, featurettes); no remote trailer URLs. */
     suspend fun fetchExtras(id: String): List<MediaItem>
@@ -224,6 +231,13 @@ interface MediaBackend {
         plexGuid: String? = null,
         season: ExternalSeasonRef? = null,
     ): List<MediaItem>?
+
+    /**
+     * The library movies or shows with one of [ids] where no title is known to search for (a link's), read from the
+     * library's own ids: the first found, with the copies read along with it. As [findByExternalIds], null when this
+     * backend can't run it; it can take seconds on a large library.
+     */
+    suspend fun findByExternalIdsAlone(ids: ExternalIds, kind: MediaKind): List<MediaItem>? = null
 
     /** An absolute image URL; `""` for a null or empty [path]. [cover] sizes to cover the box rather than fit it. */
     fun thumbnailUrl(path: String?, width: Int? = null, height: Int? = null, cover: Boolean = true): String
@@ -278,8 +292,11 @@ interface MediaBackend {
 
     // Watch state and ratings. Transport only: watch-state events are the callers'.
 
-    /** Afterwards the item is no longer in Continue Watching. */
-    suspend fun markWatched(item: MediaItem)
+    /**
+     * Afterwards the item is no longer in Continue Watching. With [playedAt] this records a playback that finished then:
+     * one play more, however many the server has (a MediaBrowser mark without it adds none to an item that has one).
+     */
+    suspend fun markWatched(item: MediaItem, playedAt: Instant? = null)
 
     suspend fun markUnwatched(item: MediaItem)
 
@@ -291,9 +308,8 @@ interface MediaBackend {
 
     /**
      * MediaBrowser only: sets the user's state of [item] as a playback left at [position] leaves it, without a playback
-     * session (which would count a play and stamp it now): [played] (the position cleared) or the position, last
-     * played at [lastPlayedAt]. Plex replays progress as a timeline report instead and throws
-     * [UnsupportedOperationException].
+     * session (which would count a play and stamp it now): the position and the [played] flag, last played at
+     * [lastPlayedAt]. Plex replays progress as a timeline report instead and throws [UnsupportedOperationException].
      */
     suspend fun writePlayState(item: MediaItem, position: Duration, played: Boolean, lastPlayedAt: Instant)
 
@@ -465,6 +481,15 @@ data class ItemWithOnDeck(val item: MediaItem?, val onDeckEpisode: MediaItem?)
 /** A backend that pages a season's episodes without extras or virtual placeholders (MediaBrowser). */
 interface SeasonEpisodePaging {
     suspend fun fetchSeasonEpisodesPage(seriesId: String, seasonId: String, start: Int? = null, size: Int? = null): LibraryPage<MediaItem>
+}
+
+/**
+ * A backend whose stopped report writes the item's resume point and takes the device's now playing away even for a video
+ * the server never heard started (MediaBrowser): one that never showed ends its transcode alone.
+ */
+interface TranscodeStopping {
+    /** Stops the server's encode of [playSessionId]; best effort. */
+    suspend fun stopTranscode(playSessionId: String)
 }
 
 /**

@@ -4,6 +4,7 @@ import com.edde746.plezy.backend.HealthStatus
 import com.edde746.plezy.backend.MediaServerHttpErrorType
 import com.edde746.plezy.backend.MediaServerHttpException
 import com.edde746.plezy.backend.MediaServerTimeouts
+import com.edde746.plezy.backend.PlaybackInitializationOptions
 import com.edde746.plezy.data.testData
 import com.edde746.plezy.image.ImageKind
 import com.edde746.plezy.image.PixelSize
@@ -12,9 +13,12 @@ import com.edde746.plezy.log.LogRedaction
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.ExternalIds
 import com.edde746.plezy.model.MediaBrowserDialect
+import com.edde746.plezy.model.MediaItem
+import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.ServerCapabilities
 import com.edde746.plezy.servers.MediaBrowserClientEvents
 import com.edde746.plezy.servers.MediaBrowserConnection
+import io.ktor.client.plugins.HttpTimeoutCapability
 import io.ktor.http.Url
 import io.ktor.utils.io.errors.IOException
 import kotlin.test.AfterTest
@@ -124,6 +128,7 @@ class JellyfinClientTest {
         assertEquals(HealthStatus.AUTH_ERROR, client(JellyfinTestServer { FakeResponse(401) }).checkHealth())
         assertEquals(HealthStatus.ACCESS_DENIED, client(JellyfinTestServer { FakeResponse(403) }).checkHealth())
         assertEquals(HealthStatus.OFFLINE, client(JellyfinTestServer { FakeResponse(500) }).checkHealth())
+        assertEquals(HealthStatus.OFFLINE, client(JellyfinTestServer { FakeResponse(bytes = "<html></html>".encodeToByteArray()) }).checkHealth(), "a portal's page")
         assertEquals(HealthStatus.OFFLINE, client(JellyfinTestServer { throw IOException("down") }).checkHealth())
     }
 
@@ -183,6 +188,18 @@ class JellyfinClientTest {
         assertEquals(primary, c.connection.baseUrl)
         c.fetchLibraries()
         assertEquals("primary.example.com", server.requests.last().url.host)
+    }
+
+    @Test fun `an address that does not connect holds a failover up no longer than a connect takes`() = runTest {
+        val primary = "https://primary.example.com"
+        // Another server at both addresses, so each is tried; the engine records the requests it answered.
+        val server = JellyfinTestServer { req -> if (req.path == "/System/Info/Public") publicInfo("machine-2") else throw IOException("primary down") }
+        val c = client(server, server.connection().copy(baseUrl = primary, baseUrls = listOf(primary, "https://fallback.example.com")))
+
+        runCatching { c.fetchLibraries() }
+
+        val probes = server.engine.requestHistory.filter { it.url.encodedPath == "/System/Info/Public" }
+        assertEquals(listOf<Long?>(2_000, 2_000), probes.map { it.getCapabilityOrNull(HttpTimeoutCapability)?.connectTimeoutMillis })
     }
 
     @Test fun failsOverToAFallbackOfTheSameServerAndPersistsIt() = runTest {
@@ -273,6 +290,22 @@ class JellyfinClientTest {
         assertEquals("true", server.single("/Shows/NextUp").query["EnableRewatching"])
     }
 
+    @Test fun `a failed read of the rewatching switch is tried again with the next Next Up request`() = runTest {
+        var reads = 0
+        val server = JellyfinTestServer { request ->
+            when {
+                request.path != "/DisplayPreferences/usersettings" -> FakeResponse(body = """{"Items":[]}""")
+                reads++ == 0 -> FakeResponse(status = 500)
+                reads == 2 -> FakeResponse(bytes = "<html></html>".encodeToByteArray())
+                else -> FakeResponse(body = """{"CustomPrefs":{"enableRewatchingInNextUp":"true"}}""")
+            }
+        }
+        val client = client(server)
+        repeat(4) { client.fetchContinueWatching(5, emptySet()) }
+        assertEquals(listOf(null, null, "true", "true"), server.requests.filter { it.path == "/Shows/NextUp" }.map { it.query["EnableRewatching"] })
+        assertEquals(3, reads)
+    }
+
     // External ids.
 
     @Test fun closingTheClientFailsItsExternalIdAsksWithoutCancellingTheirCallers() = runTest {
@@ -297,13 +330,14 @@ class JellyfinConnectorTest {
     @AfterTest
     fun closeData() = data.close()
 
-    private fun connector(server: JellyfinTestServer, scope: CoroutineScope) = JellyfinConnector(
+    private fun connector(server: JellyfinTestServer, scope: CoroutineScope, codecs: () -> VideoCodecSupport = { VideoCodecSupport() }) = JellyfinConnector(
         http = server.http,
         identity = { JellyfinDeviceIdentity("Plezy Linux", "Test Box", "1.2.3", it.deviceId) },
         cache = JellyfinApiCache(server.store, JellyfinCacheResolver(server.store, { emptyList() }, { emptyList() })),
         scope = scope,
         favorites = data.liveTvFavorites,
         persist = { _, _ -> true },
+        codecs = codecs,
     )
 
     private class Events : MediaBrowserClientEvents {
@@ -316,6 +350,30 @@ class JellyfinConnectorTest {
         override suspend fun onConnectionUpdated(updated: MediaBrowserConnection) {
             updates += updated
         }
+    }
+
+    @Test fun aCodecRefusedOrAcceptedAgainCountsFromTheNextPlayback() = runTest {
+        val source = """"Id":"src-1","Container":"mkv","MediaStreams":[{"Index":0,"Type":"Video","Codec":"vc1"}]"""
+        val server = JellyfinTestServer { req ->
+            when (req.path) {
+                "/Items/item-1" -> FakeResponse(body = """{"Id":"item-1","Type":"Movie","Name":"Movie","MediaSources":[{$source}]}""")
+                "/Items/item-1/PlaybackInfo" -> {
+                    val answer = if ("vc1" in req.body) """"SupportsDirectPlay":true""" else """"SupportsDirectPlay":false,"TranscodingUrl":"/Videos/item-1/master.m3u8""""
+                    FakeResponse(body = """{"PlaySessionId":"s1","MediaSources":[{$source,$answer}]}""")
+                }
+                else -> FakeResponse(404, "")
+            }
+        }
+        var refused = emptyList<String>()
+        val client = connector(server, this) { VideoCodecSupport(refused = refused) }.createClient(server.connection(), Events())
+        val item = MediaItem(id = "item-1", backend = BackendKind.JELLYFIN, kind = MediaKind.MOVIE)
+        suspend fun playMethod() = client.getPlaybackInitialization(PlaybackInitializationOptions(item, selectedMediaIndex = 0)).playMethod
+
+        assertEquals("DirectPlay", playMethod())
+        refused = listOf("vc1")
+        assertEquals("Transcode", playMethod())
+        refused = emptyList()
+        assertEquals("DirectPlay", playMethod())
     }
 
     @Test fun aLoadTheServerAnswersWith401IsReportedAsARefusal() = runTest {

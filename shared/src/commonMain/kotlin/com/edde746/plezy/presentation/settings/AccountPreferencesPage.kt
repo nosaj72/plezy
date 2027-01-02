@@ -136,7 +136,6 @@ internal class AccountPreferencesPage(
             ),
         )
         val library = listOfNotNull(
-            toggleRow(AccountPreferenceKey.DISPLAY_MISSING_EPISODES, T.accountPreferences.displayMissingEpisodes, T.accountPreferences.displayMissingEpisodesDescription, SettingIcon.VIEW_LIST),
             toggleRow(AccountPreferenceKey.HIDE_PLAYED_IN_LATEST, T.accountPreferences.hidePlayedInLatest, T.accountPreferences.hidePlayedInLatestDescription, SettingIcon.VISIBILITY),
             toggleRow(AccountPreferenceKey.DISPLAY_COLLECTIONS_VIEW, T.accountPreferences.displayCollectionsView, T.accountPreferences.displayCollectionsViewDescription, SettingIcon.LAYERS),
             toggleRow(AccountPreferenceKey.REWATCHING_IN_NEXT_UP, T.accountPreferences.rewatchingInNextUp, T.accountPreferences.rewatchingInNextUpDescription, SettingIcon.REPLAY),
@@ -171,7 +170,9 @@ internal class AccountPreferencesPage(
             }
             accounts = list
             val next = if (accountKey != null) list.firstOrNull { it.target.ref.key == accountKey } else list.singleOrNull()
-            val changed = next?.target?.ref != shown?.target?.ref || next?.source !== shown?.source
+            // Each listing hands out a source of its own: a new one of the same account changes nothing shown, and the
+            // writes under way go on.
+            val changed = next?.target?.ref != shown?.target?.ref || (next?.source == null) != (shown?.source == null) || failure != null
             shown = next
             if (changed) load() else publish()
         }

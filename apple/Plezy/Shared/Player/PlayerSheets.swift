@@ -301,6 +301,8 @@ private struct SubtitleSearchForm: View {
             }
             .formStyle(.grouped)
         }
+        // Another video under the open sheet: its own title.
+        .onChange(of: search.item) { title = nil }
     }
 
     private var titleBinding: Binding<String> {

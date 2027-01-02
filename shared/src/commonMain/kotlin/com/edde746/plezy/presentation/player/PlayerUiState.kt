@@ -33,7 +33,7 @@ import kotlin.time.TimeMark
  * @param subtitleTracks starts with the "Off" entry; the subtitle's row is [TrackItem.selected], the second subtitle's
  *   [TrackItem.second] ([PlayerCommand.ToggleSecondSubtitle]).
  * @param customSpeed the custom speed's control ([PlayerMenu.CUSTOM_SPEED]) at the current speed.
- * @param episodes the controls' previous and next episode buttons, for an episode of a series; null for a movie.
+ * @param episodes the controls' previous and next buttons; null with nothing to play either way (a movie alone).
  * @param options the player's options ([PlayerMenu.OPTIONS]), in order: the speed, the zoom, version and quality (with
  *   a choice), the sleep timer, HDR (where the engine controls it), auto-play of the next episode (with one), shaders
  *   (where the platform has them), the playback info, file info (where the server has it) and watch together (where
@@ -180,6 +180,7 @@ data class PlayerUiState(
         PlayerMenu.SHADERS -> T.player.options.shaders
         PlayerMenu.SLEEP_TIMER -> T.player.options.sleepTimer
         PlayerMenu.AUDIO_CHANNELS -> T.player.options.audioChannels
+        PlayerMenu.CENTER_BOOST -> T.player.options.centerBoost
         PlayerMenu.AUDIO_OUTPUT -> T.player.options.audioOutput
         PlayerMenu.WATCH_TOGETHER -> T.watchTogether.title
         PlayerMenu.TRACKS -> when {
@@ -314,7 +315,8 @@ data class QueueItem(
  * The subtitle search sheet: the [language] searched (its name, [languageCode] ISO 639-1; [languages] the choices),
  * the [title] searched, [searching] while a search runs, the [results] once one answered (each with the command that
  * downloads it), [downloading] the result being downloaded (one at a time), [message] the outcome or the failure to
- * show ("No subtitles found", "Search failed: …", "Subtitle downloaded").
+ * show ("No subtitles found", "Search failed: …", "Subtitle downloaded"). [item] is the video searched for: another
+ * one starts the title's field over.
  */
 data class SubtitleSearchState(
     val language: String,
@@ -325,6 +327,7 @@ data class SubtitleSearchState(
     val results: List<SubtitleResult>,
     val downloading: String?,
     val message: String?,
+    val item: String? = null,
 )
 
 /** One subtitle a provider has: [label] its file name, [detail] the provider, rating and flags (forced, SDH). */
@@ -384,9 +387,9 @@ sealed interface PlayerCentre {
 }
 
 /**
- * The previous and next buttons beside the transport: both show for every episode of a series and every item of a
- * queue, each enabled while there is an entry that way that this device may start: in the queue shown when there is
- * one, else as the session found it (not at the series' ends, and in a watch-together room the host's only,
+ * The previous and next buttons beside the transport: both show while there is an entry either way, or may be one
+ * still being looked up, each enabled while there is one that way that this device may start: in the queue shown when
+ * there is one, else as the session found it (not at the series' ends, and in a watch-together room the host's only,
  * [PlayerWatchUi.canChangeEpisode]). [PlayerStates.episodeButtons] has the rule.
  * @param previousRestarts Previous starts what plays again rather than the entry before: past the first seconds
  *   ([com.edde746.plezy.playback.queue.RESTART_BEFORE_PREVIOUS_SECONDS]), as every player's Previous does. Its name
@@ -496,12 +499,18 @@ data class TimelineState(
 }
 
 /**
+ * Where the playback is ([PlayerStore.playhead]): [positionSeconds] of [durationSeconds] as [TimelineState] has them
+ * (0 while the duration is unknown, and live without a window), moving on at [speed] while it plays.
+ */
+data class Playhead(val positionSeconds: Double, val durationSeconds: Double, val speed: Double)
+
+/**
  * The position moving on between the engine's reports ([TimelineState.motion]), which come every
  * [MpvLifecycle.POSITION_STEP] seconds of video: [speed] seconds of video a second since the report ([since], on the
  * store's clock). It moves on at most [REACH_SECONDS] past the report: a report that late means the playback stalled,
  * and the bar waits for the engine rather than run ahead of it.
  */
-class PlayheadMotion internal constructor(val speed: Double, private val since: TimeMark) {
+class PlayheadMotion(val speed: Double, private val since: TimeMark) {
     /** Seconds of video played since the report, as the clock and [speed] say, up to [REACH_SECONDS]. */
     internal fun secondsMoved(): Double = (since.elapsedNow().toDouble(DurationUnit.SECONDS) * speed).coerceIn(0.0, REACH_SECONDS)
 
@@ -692,6 +701,7 @@ enum class PlayerOptionId {
     AUDIO_OUTPUT,
     AUDIO_NORMALIZATION,
     AUDIO_CHANNELS,
+    CENTER_BOOST,
     SPEED,
     VERSIONS,
     HDR,

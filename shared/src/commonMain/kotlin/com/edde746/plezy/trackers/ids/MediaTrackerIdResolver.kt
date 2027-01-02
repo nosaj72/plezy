@@ -42,7 +42,8 @@ internal class MediaTrackerIdResolver(
     private val animeLists: AnimeListsLookup,
     private val animeProgress: AnimeEpisodeProgressLookup = AnimeEpisodeProgressResolver(backend),
 ) : TrackerIdResolver {
-    private val cache = MutableStateFlow<Map<String, Resolution?>>(emptyMap())
+    /** By key and whether anime ids were wanted: a tracker connected later may want them. */
+    private val cache = MutableStateFlow<Map<Pair<String, Boolean>, Resolution?>>(emptyMap())
     private val externalIdLoads = KeyedLoads<String, ExternalIds>(memoize = true)
 
     /** What the ids say about an item before its anime progress is read. */
@@ -51,15 +52,48 @@ internal class MediaTrackerIdResolver(
         val anime: AnimeIds?,
         val scope: AnimeProgressScope? = null,
         val match: AnimeEpisodeMatch? = null,
+        /** Named by the server's AniDB id alone, the mapping having no row for it yet: looked up again next time. */
+        val unmapped: Boolean = false,
+        /** The mapping couldn't be loaded, so its anime ids are unknown: looked up again next time. */
+        val mappingsMissing: Boolean = false,
     )
+
+    override var lastLackedAnimeMappings: Boolean = false
+        private set
 
     override suspend fun resolveForMovie(movie: MediaItem): ResolvedIds? {
         val resolution = cached(movie.id) { build(externalIds(movie.id), season = null, episode = null, isMovie = true) }
         return resolution?.let { ResolvedIds(it.ids, it.anime) }
     }
 
-    override suspend fun resolveForEpisode(episode: MediaItem, includeCurrentEpisode: Boolean): ResolvedIds? =
-        resolveEpisode(episode, includeAnimeProgress = true, includeCurrentEpisode = includeCurrentEpisode)
+    override suspend fun resolveForEpisode(episode: MediaItem, includeCurrentEpisode: Boolean, readProgress: Boolean): ResolvedIds? =
+        resolveEpisode(episode, includeAnimeProgress = readProgress, includeCurrentEpisode = includeCurrentEpisode)
+
+    override suspend fun animeProgress(episodes: List<MediaItem>, watched: Boolean): Int? {
+        val scoped = episodes.mapNotNull { episode -> episodeResolution(episode)?.takeIf { it.scope != null }?.let { episode to it } }
+        if (!watched) {
+            return scoped.minWithOrNull(compareBy({ (episode, r) -> r.match?.anidbEpisode ?: episode.parentIndex }, { (episode, _) -> episode.index }))
+                ?.let { (episode, r) -> animeProgress.position(episode, r.scope!!, r.match) }
+        }
+        // The mapped and show scopes read the whole show, whichever episode asks; the season scope one season.
+        return scoped.sortedByDescending { (_, r) -> r.match?.anidbEpisode ?: 0 }.distinctBy { (episode, r) -> r.scope to episode.parentIndex.takeIf { r.scope == AnimeProgressScope.SEASON } }
+            .mapNotNull { (episode, r) -> progress(episode, r, includeCurrentEpisode = false) }
+            .maxOrNull()
+    }
+
+    override suspend fun episodeIds(episodes: List<MediaItem>): Map<String, ExternalIds> {
+        if (episodes.isEmpty()) return emptyMap()
+        val read = try {
+            backend.fetchExternalIds(episodes.map { it.id })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // The episodes still go by their numbers.
+            Log.d(TAG, e) { "episode ids not read" }
+            return emptyMap()
+        }
+        return read.filterValues { it.hasCatalogIds }
+    }
 
     override suspend fun resolveForRating(item: MediaItem): RatingTarget? = when (item.kind) {
         MediaKind.MOVIE -> resolveForMovie(item)?.let { RatingTarget(RatingKind.MOVIE, it.ids.toTrackerIds(), it.anime) }
@@ -93,29 +127,43 @@ internal class MediaTrackerIdResolver(
     }
 
     private suspend fun resolveEpisode(episode: MediaItem, includeAnimeProgress: Boolean, includeCurrentEpisode: Boolean): ResolvedIds? {
+        val resolution = episodeResolution(episode) ?: return null
+        val progress = if (includeAnimeProgress) progress(episode, resolution, includeCurrentEpisode) else null
+        return ResolvedIds(resolution.ids, resolution.anime, season = episode.parentIndex, episode = episode.index, animeProgress = progress)
+    }
+
+    private suspend fun episodeResolution(episode: MediaItem): Resolution? {
         val showId = episode.grandparentId?.takeIf { it.isNotEmpty() } ?: return null
         val season = episode.parentIndex
         val number = episode.index
         val key = if (season != null && number != null) "$showId#s$season#e$number" else showId
-        val resolution = cached(key) { build(externalIds(showId), season, number, isMovie = false) } ?: return null
-        val progress = resolution.scope?.takeIf { includeAnimeProgress }?.let { scope ->
-            val match = resolution.match
-            animeProgress.resolve(
-                episode,
-                scope,
-                animeMatch = match,
-                episodeMatcher = match?.let { { other: MediaItem -> episodeMatch(resolution.ids, other.parentIndex, other.index) } },
-                includeCurrentEpisode = includeCurrentEpisode,
-            )
-        }
-        return ResolvedIds(resolution.ids, resolution.anime, season = season, episode = number, animeProgress = progress)
+        return cached(key) { build(externalIds(showId), season, number, isMovie = false) }
     }
 
-    /** The cached resolution of [key], else [build]'s, cached (`null` too). */
+    private suspend fun progress(episode: MediaItem, resolution: Resolution, includeCurrentEpisode: Boolean): Int? {
+        val scope = resolution.scope ?: return null
+        val match = resolution.match
+        return animeProgress.resolve(
+            episode,
+            scope,
+            animeMatch = match,
+            episodeMatcher = match?.let { { other: MediaItem -> episodeMatch(resolution.ids, other.parentIndex, other.index) } },
+            includeCurrentEpisode = includeCurrentEpisode,
+        )
+    }
+
+    /** The cached resolution of [key], else [build]'s, cached (`null` too) unless it lacked the mappings it wanted. */
     private suspend fun cached(key: String, build: suspend () -> Resolution?): Resolution? {
-        cache.value.let { if (key in it) return it[key] }
-        val resolution = build()
-        cache.update { it + (key to resolution) }
+        val slot = key to needsAnimeIds()
+        val known = cache.value
+        val resolution = if (slot in known) {
+            known[slot]
+        } else {
+            build().also { built ->
+                if (built?.mappingsMissing != true && built?.unmapped != true) cache.update { it + (slot to built) }
+            }
+        }
+        lastLackedAnimeMappings = resolution?.mappingsMissing == true
         return resolution
     }
 
@@ -123,15 +171,33 @@ internal class MediaTrackerIdResolver(
 
     private suspend fun build(ids: ExternalIds, season: Int?, episode: Int?, isMovie: Boolean): Resolution? {
         if (!ids.hasAny) return null
-        if (!needsAnimeIds()) return withoutAnimeIds(ids)
+        // An AniDB-only item has no other name a tracker takes: Simkl's own entry is in the mapping too.
+        if (!needsAnimeIds() && ids.hasCatalogIds) return withoutAnimeIds(ids)
         val anidb = usableAnidb(ids, if (isMovie) null else season)
-        val rows = fribb.lookup(isMovie, anidb, ids.tvdb, ids.tmdb, ids.imdb)
+        val rows = fribb.lookup(isMovie, anidb, ids.tvdb, ids.tmdb, ids.imdb) ?: return withoutMappings(ids, anidb)
         val match = if (isMovie || season == null || episode == null) null else episodeMatch(ids, season, episode)
         // An AniDB special (season 0 on AniDB) sits beside its entry's regular episodes: written as progress, its
         // number would rewind or complete the series. Trackers that take the episode by its external ids still do.
         if (match != null && match.anidbSeason == 0) return withoutAnimeIds(ids)
         val row = if (isMovie) movieRow(rows) else showRow(rows, season, anidb, match)
+        if (row?.animeIds?.isEmpty != false && !ids.hasCatalogIds) return nativeAnidb(ids, anidb)
         return Resolution(ids, row?.animeIds, progressScope(row, rows, season, isMovie, match), match)
+    }
+
+    /**
+     * An AniDB-only item the mapping names no list entry for: Simkl takes the
+     * [anidb] id itself. `null` when that id doesn't describe what plays ([usableAnidb]).
+     */
+    private fun nativeAnidb(ids: ExternalIds, anidb: Int?): Resolution? =
+        anidb?.let { Resolution(ids, AnimeIds(anidb = it), unmapped = true) }
+
+    /**
+     * The ids while the mapping couldn't be loaded: no anime list entry, Simkl's [anidb] for an AniDB-only item
+     * ([nativeAnidb]). Nothing more is looked up, which would load the mapping anew and mix its answer with this one's.
+     */
+    private fun withoutMappings(ids: ExternalIds, anidb: Int?): Resolution? = when {
+        ids.hasCatalogIds -> Resolution(ids, anime = null, mappingsMissing = true)
+        else -> anidb?.let { Resolution(ids, AnimeIds(anidb = it), unmapped = true, mappingsMissing = true) }
     }
 
     /**
@@ -150,10 +216,10 @@ internal class MediaTrackerIdResolver(
             val ids = externalIds(showId)
             when {
                 !ids.hasAny -> null
-                !needsAnimeIds() -> withoutAnimeIds(ids)
+                !needsAnimeIds() && ids.hasCatalogIds -> withoutAnimeIds(ids)
                 else -> {
                     val anidb = usableAnidb(ids, season)
-                    val rows = fribb.lookup(false, anidb, ids.tvdb, ids.tmdb, ids.imdb)
+                    val rows = fribb.lookup(false, anidb, ids.tvdb, ids.tmdb, ids.imdb) ?: return@cached withoutMappings(ids, anidb)
                     val entries = if (season == null) animeIdsForShow(ids) else animeIdsForSeason(ids, season)
                     // One Anime-Lists entry names the row; several are ambiguous; none leaves it to Fribb's seasons.
                     val row = when (entries.size) {
@@ -161,7 +227,7 @@ internal class MediaTrackerIdResolver(
                         0 -> showRow(rows, season, anidb, match = null)
                         else -> null
                     }
-                    Resolution(ids, row?.animeIds)
+                    if (row?.animeIds?.isEmpty != false && !ids.hasCatalogIds) nativeAnidb(ids, anidb) else Resolution(ids, row?.animeIds)
                 }
             }
         }
@@ -184,7 +250,8 @@ internal class MediaTrackerIdResolver(
         if (anidb != null) rows.firstOrNull { it.anidb == anidb }?.let { return it }
         var candidates = rows
         if (season != null) {
-            rows.firstOrNull { it.tvdbSeason == season || it.tmdbSeason == season }?.let { return it }
+            val mapped = rows.filter { it.tvdbSeason == season || it.tmdbSeason == season }
+            (mapped.firstOrNull { it.isRegularSeries } ?: mapped.firstOrNull())?.let { return it }
             if (season <= 0) return null
             candidates = rows.filter { !it.hasSeasonMapping }
             if (candidates.isEmpty()) return null

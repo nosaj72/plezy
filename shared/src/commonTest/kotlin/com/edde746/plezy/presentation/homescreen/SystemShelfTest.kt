@@ -15,6 +15,10 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import com.edde746.plezy.jellyfin.JellyfinMappers
+import com.edde746.plezy.model.MediaBrowserDialect
 
 /**
  * The home screen shelf: one owner at a time with a generation that grows with each change of owner, a clear when the
@@ -35,7 +39,7 @@ class SystemShelfTest {
     @BeforeTest
     fun english() = InterfaceLocale.setSystemLanguages(listOf("en"))
 
-    private fun shelf(home: FakeHomeScreen?) = SystemShelf(home) { NOW }
+    private fun shelf(home: FakeHomeScreen?) = SystemShelf(home)
 
     private fun SystemShelf.sync(profileId: String, items: List<MediaItem>, client: ShelfClient, hideSpoilers: Boolean = false, mode: EpisodePosterMode = EpisodePosterMode.SERIES_POSTER) =
         sync(profileId, items, { if (it == client.serverId) client else null }, hideSpoilers, mode)
@@ -116,7 +120,7 @@ class SystemShelfTest {
         assertEquals("Private summary", item.description)
         assertEquals(7_200_000, item.durationMillis)
         assertEquals(60_000, item.positionMillis)
-        assertEquals(NOW, item.lastEngagedMillis)
+        assertEquals(0, item.lastEngagedMillis)
         assertEquals("https://media.invalid/poster?token=transient", item.posterSource)
         assertEquals(Triple("/poster", 640, 360), client.thumbnailRequests.single())
 
@@ -125,6 +129,15 @@ class SystemShelfTest {
         assertEquals("Private title", fallback.title)
         assertNull(fallback.posterSource)
         assertEquals(1_700_000_000_000, fallback.lastEngagedMillis)
+    }
+
+    @Test
+    fun anItemNeverWatchedKeepsTheTimeItWasAdded() {
+        val home = FakeHomeScreen()
+        val shelf = shelf(home)
+        shelf.beginProfileSession("owner-a", mayPublish = true)
+        shelf.sync("owner-a", listOf(episode().copy(addedAt = 1_600_000_000)), ShelfClient())
+        assertEquals(1_600_000_000_000, home.published.single().items.single().lastEngagedMillis)
     }
 
     @Test
@@ -164,15 +177,61 @@ class SystemShelfTest {
     }
 
     @Test
-    fun watchNextKeeps640x360EpisodeThumbnailsAndTheSpoilerSafeOverride() {
-        val shelf = shelf(FakeHomeScreen(HomeScreenArtwork.LANDSCAPE))
+    fun watchNextShowsTheChosenPosterUprightAndKeepsAMoviesArtwork() {
+        val episodes = listOf(
+            episode(parentThumbPath = "/season-poster", grandparentThumbPath = "/series-poster"),
+            episode(grandparentThumbPath = "/series-poster"),
+            episode(),
+            movie(),
+        )
+        for ((mode, posters) in listOf(
+            EpisodePosterMode.SEASON_POSTER to listOf("/season-poster", "/series-poster", "/spoiler-safe-art", "/poster"),
+            EpisodePosterMode.SERIES_POSTER to listOf("/series-poster", "/series-poster", "/spoiler-safe-art", "/poster"),
+        )) {
+            val home = FakeHomeScreen(HomeScreenArtwork.LANDSCAPE)
+            val shelf = shelf(home)
+            shelf.beginProfileSession("owner-a", mayPublish = true)
+            val client = ShelfClient()
+            assertTrue(shelf.sync("owner-a", episodes, client, hideSpoilers = true, mode = mode))
+            val items = home.published.last().items
+            assertEquals(posters.map { "https://media.invalid$it?token=transient" }, items.map { it.posterSource }, "$mode")
+            assertEquals(listOf(true, true, false, false), items.map { it.uprightPoster })
+        }
+    }
+
+    /** Jellyfin and Emby name a season's and a series' picture by id, whether or not the server has one. */
+    @Test
+    fun watchNextCarriesTheSeriesPosterAndTheStillBehindAMappedSeasonPoster() {
+        val episode = JellyfinMappers.mediaItem(
+            Json.parseToJsonElement(
+                """{"Id":"ep","Name":"Pilot","Type":"Episode","SeriesName":"Show","SeasonId":"season","SeriesId":"series",
+                    "SeriesPrimaryImageTag":"s","ImageTags":{"Primary":"e"}}""",
+            ).jsonObject,
+            "server-a", null, null, MediaBrowserDialect.JELLYFIN,
+        )!!
+        val home = FakeHomeScreen(HomeScreenArtwork.LANDSCAPE)
+        val shelf = shelf(home)
+        shelf.beginProfileSession("owner-a", mayPublish = true)
+        assertTrue(shelf.sync("owner-a", listOf(episode), ShelfClient(), mode = EpisodePosterMode.SEASON_POSTER))
+
+        val item = home.published.last().items.single()
+        val sources = listOf(HomeScreenPoster(item.posterSource!!, item.uprightPoster)) + item.posterFallbacks
+        assertEquals(listOf("season" to true, "series" to true, "ep" to false), sources.map { it.source.substringAfter("/Items/").substringBefore("/") to it.upright })
+    }
+
+    @Test
+    fun watchNextUnderTheThumbnailSettingKeeps640x360StillsAndTheSpoilerSafeOverride() {
+        val home = FakeHomeScreen(HomeScreenArtwork.LANDSCAPE)
+        val shelf = shelf(home)
         shelf.beginProfileSession("owner-a", mayPublish = true)
         val client = ShelfClient()
-        val episode = episode(parentThumbPath = "/season-poster", grandparentThumbPath = "/series-poster")
+        val episode = episode(parentThumbPath = "/season-poster", grandparentThumbPath = "/series-poster").copy(summary = "What happens")
 
-        assertTrue(shelf.sync("owner-a", listOf(episode), client, hideSpoilers = true))
-        assertTrue(shelf.sync("owner-a", listOf(episode), client))
+        val mode = EpisodePosterMode.EPISODE_THUMBNAIL
+        assertTrue(shelf.sync("owner-a", listOf(episode), client, hideSpoilers = true, mode = mode))
+        assertTrue(shelf.sync("owner-a", listOf(episode), client, mode = mode))
         assertEquals(listOf("/spoiler-safe-art", "/episode-still"), client.thumbnailRequests.map { it.first })
+        assertEquals(listOf(null, "What happens"), home.published.takeLast(2).map { it.items.single().description })
         assertTrue(client.thumbnailRequests.all { it.second == 640 && it.third == 360 })
     }
 
@@ -218,8 +277,4 @@ class SystemShelfTest {
         serverId = "server-a",
         serverName = "Server",
     )
-
-    private companion object {
-        const val NOW = 1_234_567L
-    }
 }

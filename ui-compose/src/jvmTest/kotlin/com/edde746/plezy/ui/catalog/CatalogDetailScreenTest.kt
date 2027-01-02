@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsFocused
@@ -33,7 +34,9 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.DpRect
@@ -55,8 +58,10 @@ import com.edde746.plezy.presentation.catalog.CatalogDetailFact
 import com.edde746.plezy.presentation.catalog.CatalogDetailUiState
 import com.edde746.plezy.presentation.catalog.CatalogLibraryCopy
 import com.edde746.plezy.presentation.catalog.CatalogLibrarySection
+import com.edde746.plezy.presentation.catalog.CatalogRelationEntry
 import com.edde746.plezy.presentation.catalog.CatalogRequestAction
 import com.edde746.plezy.presentation.catalog.CatalogWatchlistAction
+import com.edde746.plezy.presentation.navigation.TopLevelDestination
 import com.edde746.plezy.presentation.seerr.SeerrBlock
 import com.edde746.plezy.presentation.theme.Appearance
 import com.edde746.plezy.presentation.theme.AppearanceSettings
@@ -65,12 +70,17 @@ import com.edde746.plezy.ui.adaptive.AdaptiveLayout
 import com.edde746.plezy.ui.backOwner
 import com.edde746.plezy.ui.components.OverlayHostBox
 import dev.edde746.focus.arrowKeyFocus
+import dev.edde746.focus.FocusVisibility
+import dev.edde746.focus.LocalFocusVisibility
+import androidx.compose.ui.semantics.SemanticsProperties
+import com.edde746.plezy.ui.navigation.NavigationScaffold
 import com.edde746.plezy.ui.probe.FocusedProbe
 import com.edde746.plezy.ui.probe.LocalLayoutProbe
 import com.edde746.plezy.ui.theme.LocalAppearance
 import com.edde746.plezy.ui.theme.PlezyTheme
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.test.requestFocus
@@ -81,8 +91,27 @@ class CatalogDetailScreenTest {
     private val calls = mutableListOf<String>()
     private val dispatcher = NavigationEventDispatcher()
     private val probe = FocusedProbe()
+    private val menu = CatalogMenuState()
     private var covered by mutableStateOf(false)
     private var shown by mutableStateOf<CatalogDetailUiState?>(null)
+
+    /** The related titles stand side by side as far as the page is wide, its own margins aside. */
+    @Test
+    fun theRelatedTitlesFillThePagesWidth() = runComposeUiTest {
+        val relations = listOf("Sicario", "Dune").map { CatalogRelationEntry("Sequel", it, title(it)) }
+        detail(FormFactor.TV, state().copy(relations = relations))
+        val (first, second) = relations.map { onNode(button(it.text)).fetchSemanticsNode().boundsInRoot }
+        assertEquals(first.top, second.top)
+        assertTrue(second.left > first.right)
+    }
+
+    /** A long press on a card of More like this opens its menu, as on every other catalog card. */
+    @Test
+    fun aLongPressOnAMoreLikeThisCardOpensItsMenu() = runComposeUiTest {
+        detail(FormFactor.HANDHELD, state().copy(related = listOf(title("Sicario"))))
+        onNodeWithContentDescription("Sicario").performSemanticsAction(SemanticsActions.OnLongClick)
+        assertEquals("Sicario", menu.shown?.item?.title)
+    }
 
     /**
      * On TV the D-pad walks down the detail page in its order: from the actions through the overview, each library copy
@@ -140,6 +169,108 @@ class CatalogDetailScreenTest {
         onNodeWithText("Denis Villeneuve").assertIsDisplayed()
         press(Key.DirectionUp)
         assertEquals("catalogDetail.cast.0", probe.focused)
+    }
+
+    /** On TV, Up from below back onto the actions brings the page back to its top: the tagline and the title show again. */
+    @Test
+    fun upOntoTheActionsScrollsThePageBackToItsTop() = runComposeUiTest {
+        detail(
+            FormFactor.TV,
+            state().copy(
+                tagline = "Why are they here?",
+                stats = (1..40).map { "Stat $it" },
+                overview = LONG_OVERVIEW,
+                cast = listOf(CatalogCastMember("Amy Adams", "Louise Banks")),
+            ),
+        )
+        val top = onNodeWithText("Why are they here?").getBoundsInRoot()
+        repeat(MAX_STEPS) { if (probe.focused != "catalogDetail.cast.0") press(Key.DirectionDown) }
+        assertEquals("catalogDetail.cast.0", probe.focused)
+        assertNotEquals(top, onNodeWithText("Why are they here?").getBoundsInRoot(), "the page scrolled down")
+
+        repeat(MAX_STEPS) { if (probe.focused !in ACTIONS) press(Key.DirectionUp) }
+        assertTrue(probe.focused in ACTIONS, "${probe.focused}")
+        assertEquals(top, onNodeWithText("Why are they here?").getBoundsInRoot())
+    }
+
+    /**
+     * On TV a title only Available has nothing to press in its actions row: the overview is the page's topmost stop, and
+     * Up onto it from below brings the page back to its top.
+     */
+    @Test
+    fun upOntoTheOverviewBringsThePageToItsTopWhereNoActionTakesAPress() = runComposeUiTest {
+        detail(FormFactor.TV, available().copy(settled = false, overview = LONG_OVERVIEW, library = copies(MOVIES)))
+        val top = onNodeWithText("Arrival").getBoundsInRoot()
+        runOnIdle { shown = checkNotNull(shown).copy(settled = true) }
+        waitForIdle()
+        repeat(MAX_STEPS) { if (probe.focused != "catalogDetail.cast.0") press(Key.DirectionDown) }
+        assertNotEquals(top, onNodeWithText("Arrival").getBoundsInRoot(), "the page scrolled down")
+
+        repeat(MAX_STEPS) { if (probe.focused != "catalogDetail.overview") press(Key.DirectionUp) }
+        assertEquals("catalogDetail.overview", probe.focused)
+        assertEquals(top, onNodeWithText("Arrival").getBoundsInRoot())
+    }
+
+    /**
+     * With an overview that shows whole, the library copy is the topmost stop: Up onto it brings the page back to how it
+     * opened, as near its top as shows the copy.
+     */
+    @Test
+    fun upOntoACopyBringsThePageBackToHowItOpenedWhereNothingAboveTakesFocus() = runComposeUiTest {
+        detail(FormFactor.TV, available().copy(library = copies(MOVIES)))
+        onNode(button(MOVIES)).assertIsFocused()
+        val opened = onNodeWithText("Arrival").getBoundsInRoot()
+        repeat(MAX_STEPS) { if (probe.focused != "catalogDetail.cast.0") press(Key.DirectionDown) }
+        assertNotEquals(opened, onNodeWithText("Arrival").getBoundsInRoot(), "the page scrolled down")
+
+        press(Key.DirectionUp)
+        onNode(button(MOVIES)).assertIsFocused()
+        assertEquals(opened, onNodeWithText("Arrival").getBoundsInRoot())
+    }
+
+    /**
+     * Beside the TV column, Up from the page's topmost stop stays on it, be that the overview or, where it takes no
+     * focus, a copy the head leaves at the window's foot.
+     */
+    @Test
+    fun upFromThePagesTopmostStopStaysOnItBesideTheTvColumn() = runComposeUiTest {
+        val page = available().copy(stats = (1..40).map { "Stat $it" }, library = copies(MOVIES))
+        detail(FormFactor.TV, page.copy(overview = LONG_OVERVIEW), navigation = true)
+        repeat(MAX_STEPS) { press(Key.DirectionUp) }
+        assertEquals("catalogDetail.overview", probe.focused)
+
+        runOnIdle { shown = page }
+        waitForIdle()
+        onNode(button(MOVIES)).requestFocus()
+        waitForIdle()
+        repeat(MAX_STEPS) { press(Key.DirectionUp) }
+        assertEquals("catalogDetail.copy.0", probe.focused)
+        press(Key.DirectionLeft)
+        assertEquals("nav.explore", probe.focused)
+    }
+
+    /** A title only Available, with a cast and a background long enough to scroll its head away. */
+    private fun available() = state().copy(
+        watchlist = null,
+        request = CatalogRequestAction(329865, "Arrival", SeerrBlock.AVAILABLE),
+        hasTrailer = false,
+        cast = listOf(CatalogCastMember("Amy Adams", "Louise Banks")),
+    )
+
+    /**
+     * With focus not showing (a mouse's), focus handed to a control still in view, as a sheet closing does, leaves a
+     * scrolled page where it is.
+     */
+    @Test
+    fun focusHandedBackUnshownKeepsAScrolledPageInPlace() = runComposeUiTest {
+        detail(FormFactor.TV, state().copy(overview = LONG_OVERVIEW), focusShown = false)
+        onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)).performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 100f) }
+        waitForIdle()
+        val scrolled = onNodeWithText("Arrival").getBoundsInRoot()
+        onNodeWithText(T.seerr.request).requestFocus()
+        waitForIdle()
+        onNodeWithText(T.seerr.request).assertIsFocused()
+        assertEquals(scrolled, onNodeWithText("Arrival").getBoundsInRoot())
     }
 
     /** Two characters of one name and role (an anime's supporting cast) each have their card. */
@@ -376,6 +507,14 @@ class CatalogDetailScreenTest {
         onAllNodesWithContentDescription("${T.common.ratingSource.imdb} 8.6").assertCountEquals(1)
     }
 
+    /** A logo on a page with no picture starts under Back's row, never under the bar or Back. */
+    @Test
+    fun aLogoWithoutAPictureStaysClearOfBack() = runComposeUiTest {
+        detail(FormFactor.HANDHELD, state().copy(item = state().item.copy(logoUrl = "/logo.png")))
+        val logo = onAllNodesWithContentDescription("Arrival").onFirst().getBoundsInRoot()
+        assertTrue(logo.top >= 68.dp, "the logo's top at ${logo.top}")
+    }
+
     private fun state(message: String? = null) = CatalogDetailUiState(
         item = CatalogItem(CatalogSourceId.TRAKT, MediaKind.MOVIE, "Arrival", CatalogItemIds(tmdb = 329865)),
         tagline = null,
@@ -408,7 +547,8 @@ class CatalogDetailScreenTest {
 
     private lateinit var focus: FocusManager
 
-    private fun ComposeUiTest.detail(formFactor: FormFactor, state: CatalogDetailUiState, touch: Boolean = false) {
+    private fun ComposeUiTest.detail(formFactor: FormFactor, state: CatalogDetailUiState, touch: Boolean = false, focusShown: Boolean = true, navigation: Boolean = false) {
+        val visibility = FocusVisibility(focusShown)
         shown = state
         setContent {
             focus = LocalFocusManager.current
@@ -420,13 +560,16 @@ class CatalogDetailScreenTest {
                 LocalNavigationEventDispatcherOwner provides owner,
                 LocalAppearance provides Appearance.of(AppearanceSettings(), formFactor, supporterUnlocked = false),
                 LocalLayoutProbe provides probe,
+                LocalFocusVisibility provides visibility,
             ) {
                 PlezyTheme {
                     Box(Modifier.size(size)) {
                         AdaptiveLayout(formFactor, Modifier.arrowKeyFocus()) {
                             OverlayHostBox {
                                 val saved = rememberSaveableStateHolder()
-                                if (!covered) saved.SaveableStateProvider("page") { CatalogDetailContent(checkNotNull(shown), intents()) }
+                                NavigationScaffold(TopLevelDestination.entries, TopLevelDestination.EXPLORE, onSelect = {}, showNavigation = navigation) {
+                                    if (!covered) saved.SaveableStateProvider("page") { CatalogDetailContent(checkNotNull(shown), intents(), menu = menu) }
+                                }
                             }
                         }
                     }
@@ -440,6 +583,8 @@ class CatalogDetailScreenTest {
         onRoot().performKeyInput { pressKey(key) }
         waitForIdle()
     }
+
+    private fun title(name: String) = CatalogItem(CatalogSourceId.TRAKT, MediaKind.MOVIE, name, CatalogItemIds(tmdb = name.hashCode()))
 
     /** The pressable element showing [text]. */
     private fun button(text: String): SemanticsMatcher = hasText(text) and hasClickAction()
@@ -478,5 +623,6 @@ class CatalogDetailScreenTest {
 
         /** More presses than any walk here takes. */
         const val MAX_STEPS = 10
+        val ACTIONS = setOf("catalogDetail.watchlist", "catalogDetail.request")
     }
 }

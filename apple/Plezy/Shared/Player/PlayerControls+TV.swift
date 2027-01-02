@@ -6,8 +6,8 @@ import PlezyKit
 /// panel across the bottom by Down from the timeline (live: play/pause), as Down from AVKit's timeline opens its info
 /// panel, on its first tab (the chapters where the video has them); the playback info also from the options menu. From
 /// the bottom up, the timeline with its times under it (`TVTimeline`), and over it the episode line and the title on the
-/// left, the buttons on the right, their bottoms level: the room pill, the previous and the next episode (for an episode
-/// of a series), then the menus (`PlayerMenuBar`). The timeline takes focus when the controls come up: Select plays or
+/// left, the buttons on the right, their bottoms level: the room pill, the previous and the next episode (with one either
+/// way), then the menus (`PlayerMenuBar`). The timeline takes focus when the controls come up: Select plays or
 /// pauses, left and right skip by the seek step (`RemoteSwipe`), up reaches the buttons (a disabled episode button
 /// takes no focus, and one that turns off under focus hands it to the timeline: `PlayerFocus.target`). While a menu is
 /// open the bar stays out of focus's way; as it closes, focus goes back to the button that opened it
@@ -62,6 +62,7 @@ struct TVControls: View {
                                 .environment(\.layoutDirection, .leftToRight)
                             }
                             CastButton(look: .player, id: "player.cast")
+                                .focused(focus, equals: .cast)
                             PlayerMenuBar(playback: playback, state: state, focus: focus)
                         }
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { onButtonsTop($0) }
@@ -146,9 +147,11 @@ private struct TVTimeline: View {
 
     var body: some View {
         let now = timeline.state
-        // While the video plays the playhead moves on at each frame between the store's reports
-        // (`TimelineState.progressNow`), and the elapsed time under it with it.
-        TimelineView(.animation(paused: now.motion == nil)) { _ in
+        // While the video plays the playhead moves on between the store's reports (`TimelineState.progressNow`), a
+        // point at a time, and the elapsed time under it with it: over a film a point is seconds apart, and a frame at
+        // each refresh in between would draw the same bar again.
+        let point = now.motion.map { now.durationSeconds / max(Double(width), 1) / $0.speed }
+        TimelineView(.animation(minimumInterval: point, paused: now.motion == nil)) { _ in
             content(now)
         }
     }

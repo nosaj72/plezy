@@ -112,6 +112,7 @@ fun AppGraph.devAppSession(launch: DevLaunch, platform: AppPlatform, failed: (St
                 signedIn.complete(Unit)
             }
             if (launch.revokeToken) app.revokeDevToken(sessions.first())
+            launch.secondProfile?.let { app.addDevSecondProfile(sessions.first(), it) }
             if (launch.downloads.isNotEmpty()) app.queueDevDownloads(sessions.first(), launch.downloads)
             if (launch.unsyncedWatch > 0 || launch.failingSyncRule) {
                 app.seedDevSyncFailures(sessions.first(), data.offlineWatch, launch.unsyncedWatch, launch.failingSyncRule)
@@ -227,10 +228,11 @@ private suspend fun AppSession.devMusicItem(serverId: String, title: String, kin
  * Signs the active profile in to [seerr] with its local account ([activeDevProfile]).
  */
 private suspend fun AppSession.signInToSeerr(seerr: DevSeerr) {
-    awaitAccounts(activeDevProfile().id)
+    val profileId = activeDevProfile().id
+    awaitAccounts(profileId)
     val instance = this.seerr.auth.probeFirstReachable(seerr.url)
     val signedIn = this.seerr.auth.signInWithLocal(instance.baseUrl, seerr.email, seerr.password)
-    this.seerr.adoptSession(signedIn.copy(instanceLabel = instance.settings.instanceLabel, product = instance.settings.product))
+    this.seerr.adoptSession(profileId, signedIn.copy(instanceLabel = instance.settings.instanceLabel, product = instance.settings.product))
 }
 
 /**

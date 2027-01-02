@@ -1,6 +1,7 @@
 package com.edde746.plezy.playback.session
 
 import com.edde746.plezy.backend.HealthStatus
+import com.edde746.plezy.backend.InMemoryApiCacheStore
 import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.backend.MediaServerHttpErrorType
 import com.edde746.plezy.backend.MediaServerHttpException
@@ -36,11 +37,17 @@ import com.edde746.plezy.playback.queue.maestroEpisodes
 import com.edde746.plezy.playback.queue.maestroServer
 import com.edde746.plezy.playback.report.ReportKind
 import com.edde746.plezy.playback.source.FakeDownloads
+import com.edde746.plezy.playback.source.PlaybackServers
+import com.edde746.plezy.playback.source.PlaybackSourceResolver
+import com.edde746.plezy.playback.source.cachedMetadata
 import com.edde746.plezy.playback.tracks.TrackType
 import com.edde746.plezy.plex.PlexClientEnvironment
 import com.edde746.plezy.plex.TEST_SERVER_ID
 import com.edde746.plezy.plex.jsonResponse
 import com.edde746.plezy.plex.testPlexClient
+import com.edde746.plezy.presentation.player.EpisodeButtons
+import com.edde746.plezy.presentation.player.PlayerStates
+import com.edde746.plezy.servers.ServerPlayQueue
 import com.edde746.plezy.settings.AppSettings
 import com.edde746.plezy.settings.PlayerSettingScope
 import com.edde746.plezy.settings.ScopedPlayerPrefs
@@ -49,6 +56,7 @@ import com.edde746.plezy.strings.T
 import dev.edde746.mpv.engine.EngineError
 import dev.edde746.mpv.engine.Chapter
 import dev.edde746.mpv.engine.EngineErrorKind
+import dev.edde746.mpv.engine.HardwareDecoder
 import dev.edde746.mpv.engine.SkipKind
 import dev.edde746.mpv.engine.TrackKind
 import io.ktor.client.engine.mock.respond
@@ -61,6 +69,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.io.buffered
@@ -79,7 +88,7 @@ import kotlin.time.Duration.Companion.seconds
 
 /** The playback session end to end over a fake server and a scripted engine. */
 class PlaybackSessionTest {
-    private fun TestScope.rig(backend: BackendKind = BackendKind.PLEX) = SessionRig(this, SessionBackend(backend = backend))
+    private fun TestScope.rig(backend: BackendKind = BackendKind.PLEX) = SessionRig(this, sessionBackend(backend))
 
     @Test
     fun aLaunchedPlayResolvesBeforeItsEngineIsUsedAndOpensWhatItResolved() = runTest {
@@ -141,14 +150,27 @@ class PlaybackSessionTest {
     }
 
     @Test
-    fun nothingIsReportedBeforeTheFirstFrame() = runTest {
-        with(rig()) {
-            play(movie())
+    fun `before the first frame only the close is reported and only for an item of known length`() = runTest {
+        for (durationMs in listOf(600_000L, null)) with(rig()) {
+            play(movie(durationMs = durationMs))
             elapse(30.seconds)
+            assertEquals(emptyList(), backend.states)
             session.close()
             idle()
-            assertEquals(emptyList(), backend.states, "a stop without a frame ends nothing on the server")
+            assertEquals(if (durationMs == null) emptyList() else listOf("stopped"), backend.states)
             assertEquals(emptyList(), trackers.events)
+        }
+    }
+
+    @Test
+    fun `a Jellyfin video closed before its first frame ends its transcode alone`() = runTest {
+        for (transcoding in listOf(false, true)) with(rig(BackendKind.JELLYFIN)) {
+            backend.initialize = { SessionBackend.streamOf(it).copy(isTranscoding = transcoding, playSessionId = "ps-1") }
+            play(movie(backend = BackendKind.JELLYFIN, viewOffsetMs = 60_000))
+            session.close()
+            idle()
+            assertEquals(emptyList(), backend.states, "a stop would write its resume point and end what plays next")
+            assertEquals(if (transcoding) listOf("ps-1") else emptyList(), (backend as JellyfinSessionBackend).stoppedTranscodes)
         }
     }
 
@@ -305,6 +327,88 @@ class PlaybackSessionTest {
             open(1200.0)
             assertEquals("started e2 @0 playing=true", trackers.events.last())
             assertTrue(session.info.value.hasPreviousEpisode)
+        }
+    }
+
+    @Test
+    fun `an episode left in this player resumes where it was left`() = runTest {
+        with(rig(BackendKind.JELLYFIN)) {
+            val first = episode("e1", 1).copy(viewOffsetMs = 60_000)
+            backend.episodes = listOf(first, episode("e2", 2))
+            play(first)
+            open(1200.0)
+            at(300.0)
+            idle()
+            session.playNextEpisode()
+            idle()
+            open(1200.0)
+            idle()
+            session.playPreviousEpisode()
+            idle()
+            assertEquals("https://srv/e1/v1080", engine.loads.last().url)
+            assertEquals(300.0, engine.loads.last().startSeconds, "not the queue's older place")
+        }
+    }
+
+    @Test
+    fun `an episode whose stop never reached the server resumes where it was left`() = runTest {
+        // A stream whose stop failed; a download whose stop is still on its way.
+        for (downloaded in listOf(false, true)) with(rig(BackendKind.JELLYFIN)) {
+            val first = episode("e1", 1).copy(viewOffsetMs = 60_000)
+            val second = episode("e2", 2)
+            backend.episodes = listOf(first, second)
+            if (downloaded) {
+                for (e in listOf(first, second)) downloads.add(FakeDownloads.Copy("srv", e.id, listOf("file:///dl/${e.id}.mkv")))
+                backend.stoppedGate = CompletableDeferred()
+            } else {
+                backend.refuseReports = { if (it == ReportKind.STOPPED) IllegalStateException("gone") else null }
+            }
+            play(first)
+            open(1200.0)
+            at(300.0)
+            idle()
+            session.playNextEpisode()
+            idle()
+            open(1200.0)
+            idle()
+            session.playPreviousEpisode()
+            idle()
+            assertEquals(if (downloaded) "file:///dl/e1.mkv" else "https://srv/e1/v1080", engine.loads.last().url)
+            assertEquals(300.0, engine.loads.last().startSeconds, "downloaded $downloaded")
+
+            open(1200.0)
+            at(1190.0)
+            idle()
+            session.playNextEpisode()
+            idle()
+            open(1200.0)
+            idle()
+            session.playPreviousEpisode()
+            idle()
+            assertEquals(0.0, engine.loads.last().startSeconds ?: 0.0, "finished, downloaded $downloaded")
+            backend.stoppedGate?.complete(Unit)
+            idle()
+        }
+    }
+
+    /** Opening the next episode pauses the one it leaves. */
+    @Test
+    fun offlineAnEpisodeLeftForTheNextFromItsEndIsLastQueuedAsFinished() = runTest {
+        with(rig(BackendKind.PLEX)) {
+            servers.online.clear()
+            val episodes = listOf(episode("e1", 1), episode("e2", 2))
+            for (e in episodes) downloads.add(FakeDownloads.Copy("srv", e.id, listOf("file:///dl/${e.id}.mkv")))
+            downloadedEpisodes = episodes
+            play(episodes[0]) { it.copy(offline = true) }
+            open(1200.0)
+            at(1190.0)
+            idle()
+            session.playNextEpisode()
+            idle()
+            open(1200.0)
+            idle()
+            assertEquals("file:///dl/e2.mkv", engine.loads.last().url)
+            assertEquals("e1 @1200000", queued.last { it.startsWith("e1") }, "$queued")
         }
     }
 
@@ -478,6 +582,49 @@ class PlaybackSessionTest {
             assertEquals("https://srv/m1/part0", engine.loads.last().url)
             assertEquals(1800.0, engine.loads.last().startSeconds)
             assertTrue(backend.reports.none { it.state == "stopped" && it.positionMs == 5_400_000L }, "a part's end isn't the item's")
+        }
+    }
+
+    @Test
+    fun `a stream that dies in an early part of a stacked item opens that part again where it was`() = runTest {
+        with(rig()) {
+            stackParts()
+            play(movie(durationMs = 5_400_000))
+            open(3000.0)
+            at(1500.0)
+            engine.report { it.copy(eof = true) }
+            idle()
+            assertEquals("https://srv/m1/part0", engine.loads.last().url)
+            assertEquals(1500.0, engine.loads.last().startSeconds)
+        }
+    }
+
+    @Test
+    fun `a next part that does not open says so and retry opens it`() = runTest {
+        for (refused in listOf(false, true)) {
+            with(rig()) {
+                stackParts()
+                val answers = backend.initialize
+                play(movie(durationMs = 5_400_000))
+                open(3000.0)
+                if (!refused) backend.initialize = { throw MediaServerHttpException(MediaServerHttpErrorType.UNKNOWN, "busy", statusCode = 503) }
+                engine.report { it.copy(positionSeconds = 2999.5, eof = true, paused = true) }
+                idle()
+                if (refused) engine.refuse("Failed to open stream")
+                idle()
+                assertNotNull(session.info.value.failure, "refused $refused")
+                val stops = backend.states.count { it == "stopped" }
+
+                backend.initialize = answers
+                session.retry()
+                idle()
+                assertEquals(stops, backend.states.count { it == "stopped" }, "the ended part is stopped once, refused $refused")
+                assertEquals(1, trackers.events.count { it.startsWith("started") }, "refused $refused")
+                assertEquals("https://srv/m1/part1", engine.loads.last().url, "refused $refused")
+                assertEquals(0.0, engine.loads.last().startSeconds)
+                open(2400.0)
+                assertNull(session.info.value.failure)
+            }
         }
     }
 
@@ -2055,7 +2202,6 @@ class PlaybackSessionTest {
     fun closingAnOpenThatShowedNoFrameStillEndsItsServerSessionWithoutAScrobble() = runTest {
         with(rig()) {
             play(movie(viewOffsetMs = 120_000))
-            engine.report { it.copy(durationSeconds = 600.0) }
             idle()
             session.close()
             idle()
@@ -2066,10 +2212,25 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun `closing a switch that showed no frame keeps the place it was made at`() = runTest {
+        with(rig()) {
+            play(movie(viewOffsetMs = 60_000))
+            open(600.0)
+            at(300.0)
+            session.selectQuality(TranscodeQualityPreset.P720_2MBPS)
+            idle()
+            session.selectVersion(1)
+            idle()
+            session.close()
+            idle()
+            assertEquals(listOf(300_000L, 300_000L, 300_000L), backend.reports.filter { it.state == "stopped" }.map { it.positionMs })
+        }
+    }
+
+    @Test
     fun switchingAwayFromAnOpenThatShowedNoFrameReportsItStoppedBeforeTheNextResolve() = runTest {
         with(rig()) {
             play(movie(viewOffsetMs = 60_000))
-            engine.report { it.copy(durationSeconds = 600.0) }
             idle()
             val gate = CompletableDeferred<Unit>()
             backend.initializationGate = gate
@@ -2193,6 +2354,77 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun `a pick of the same video further down the playlist goes on from there`() = runTest {
+        with(rig()) {
+            val items = listOf(movie(), movie(), movie("m2")).mapIndexed { i, item -> item.copy(playQueueItemId = 900 + i) }
+            playbackState.setPlaybackFromPlayQueue(ServerPlayQueue(id = 7, selectedItemId = 900, totalCount = 3, items = items), "playlist-9")
+            play(items.first())
+            open(600.0)
+            idle()
+            assertFalse(session.info.value.hasPreviousEpisode)
+
+            session.playQueueItem(session.info.value.queue[1].key)
+            idle()
+            open(600.0)
+            val info = session.info.value
+            assertEquals(listOf(false, true, false), info.queue.map { it.current })
+            assertEquals("Movie m2", info.nextEpisode?.title)
+            assertTrue(info.hasPreviousEpisode)
+        }
+    }
+
+    @Test
+    fun onlyWhatMayHaveNeighboursWaitsForThem() = runTest {
+        with(rig(BackendKind.JELLYFIN)) {
+            play(movie())
+            open(600.0)
+            idle()
+            assertFalse(session.info.value.mayHaveOthers, "a movie alone")
+            assertNull(buttons())
+        }
+        with(rig(BackendKind.JELLYFIN)) {
+            val alone = episode("e1", 1)
+            backend.episodes = listOf(alone)
+            play(alone)
+            open(1200.0)
+            idle()
+            val info = session.info.value
+            assertFalse(info.mayHaveOthers || info.hasPreviousEpisode, "a series of one episode")
+            assertNull(info.nextEpisode)
+        }
+        with(rig(BackendKind.JELLYFIN)) {
+            val first = episode("e1", 1)
+            play(first)
+            open(1200.0)
+            idle()
+            assertTrue(session.info.value.mayHaveOthers, "the series couldn't be read")
+        }
+    }
+
+    @Test
+    fun theNextEpisodeWaitsForItsNeighboursUntilItsOpenFails() = runTest {
+        with(rig(BackendKind.JELLYFIN)) {
+            val first = episode("e1", 1)
+            backend.episodes = listOf(first, episode("e2", 2))
+            play(first)
+            open(1200.0)
+            idle()
+            assertFalse(session.info.value.mayHaveOthers)
+            var pending = false
+            backend.initialize = {
+                pending = session.info.value.mayHaveOthers
+                throw MediaServerHttpException(MediaServerHttpErrorType.UNKNOWN, "refused", statusCode = 503)
+            }
+            session.playNextEpisode()
+            idle()
+            assertTrue(pending, "as the next episode opens")
+            val info = session.info.value
+            assertFalse(info.mayHaveOthers, "back at the first")
+            assertEquals("Episode 2", info.nextEpisode?.title)
+        }
+    }
+
+    @Test
     fun anEpisodeOpenedOnItsOwnKeepsTheSeriesQueueItsLookupBuilt() = runTest {
         with(rig(BackendKind.EMBY)) {
             val series = listOf(episode("e1", 1, BackendKind.EMBY), episode("e2", 2, BackendKind.EMBY), episode("e3", 3, BackendKind.EMBY))
@@ -2201,11 +2433,13 @@ class PlaybackSessionTest {
             backend.episodeQueueGate = gate
             // Continue watching's copy of the episode, with its resume point: not the series list's.
             play(series[1].copy(viewOffsetMs = 40_000))
+            assertTrue(session.info.value.mayHaveOthers, "the series hasn't answered yet")
             // The series answers as the first frame comes.
             gate.complete(Unit)
             open(1200.0)
             idle()
             val info = session.info.value
+            assertFalse(info.mayHaveOthers)
             assertEquals(listOf(false, true, false), info.queue.map { it.current }, "the series around the episode")
             assertTrue(info.hasPreviousEpisode)
             assertEquals("Episode 3", info.nextEpisode?.title)
@@ -2237,6 +2471,144 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun `the last of two quick audio picks on a Plex transcode plays`() = runTest {
+        for (slow in listOf("302", "303")) withPlexAudioPicks { session, held, picks ->
+            val stored = CompletableDeferred<Unit>()
+            held[slow] = stored
+            session.selectSourceTrack(TrackKind.AUDIO, 302)
+            session.selectSourceTrack(TrackKind.AUDIO, 303)
+            idle()
+            stored.complete(Unit)
+            idle()
+            open(600.0)
+            assertEquals(303, session.pickedAudio(), "slow $slow")
+            assertEquals(2, engine.loads.size, "slow $slow")
+            assertEquals(listOf("302", "303"), picks, "the server keeps the last one, slow $slow")
+        }
+    }
+
+    @Test
+    fun `an audio pick stored while the one before it opens plays after it`() = runTest {
+        withPlexAudioPicks { session, held, _ ->
+            val decided = CompletableDeferred<Unit>()
+            val stored = CompletableDeferred<Unit>()
+            held["decision"] = decided
+            held["303"] = stored
+            session.selectSourceTrack(TrackKind.AUDIO, 302)
+            idle()
+            session.selectSourceTrack(TrackKind.AUDIO, 303)
+            idle()
+            decided.complete(Unit)
+            idle()
+            open(600.0)
+            assertEquals(302, session.pickedAudio())
+            stored.complete(Unit)
+            idle()
+            open(600.0)
+            assertEquals(303, session.pickedAudio())
+            assertEquals(3, engine.loads.size)
+        }
+    }
+
+    @Test
+    fun `an audio pick that waits to be stored is stored after a quality switch opened the video again`() = runTest {
+        withPlexAudioPicks { session, held, picks ->
+            val stored = CompletableDeferred<Unit>()
+            held["302"] = stored
+            session.selectSourceTrack(TrackKind.AUDIO, 302)
+            session.selectSourceTrack(TrackKind.AUDIO, 303)
+            idle()
+            session.selectQuality(TranscodeQualityPreset.P1080_8MBPS)
+            idle()
+            open(600.0)
+            stored.complete(Unit)
+            idle()
+            open(600.0)
+            assertEquals(303, session.pickedAudio())
+            assertEquals(listOf("302", "303"), picks)
+        }
+    }
+
+    @Test
+    fun `an audio pick taken back while it is stored leaves the track before it`() = runTest {
+        withPlexAudioPicks { session, held, picks ->
+            session.selectSourceTrack(TrackKind.AUDIO, 302)
+            idle()
+            open(600.0)
+            val stored = CompletableDeferred<Unit>()
+            held["303"] = stored
+            session.selectSourceTrack(TrackKind.AUDIO, 303)
+            idle()
+            session.selectSourceTrack(TrackKind.AUDIO, 302)
+            idle()
+            stored.complete(Unit)
+            idle()
+            assertEquals(302, session.pickedAudio())
+            assertEquals(2, engine.loads.size, "it plays already")
+            assertEquals(listOf("302", "303", "302"), picks)
+        }
+    }
+
+    private fun PlaybackSession.pickedAudio() = info.value.sourceAudio.singleOrNull { it.selected }?.id
+
+    /**
+     * A Plex transcode with the audio streams 301 to 303 playing. The server holds what `held` names, the storing of a
+     * stream's pick or the next `decision`; `picks` are the picks stored, in their order.
+     */
+    private suspend fun TestScope.withPlexAudioPicks(
+        test: suspend SessionRig.(session: PlaybackSession, held: MutableMap<String, CompletableDeferred<Unit>>, picks: List<String>) -> Unit,
+    ) {
+        val held = mutableMapOf<String, CompletableDeferred<Unit>>()
+        val picks = mutableListOf<String>()
+        val streams = (301..303).joinToString(",") { """{"streamType":2,"id":$it,"index":${it - 300},"codec":"aac","title":"Track $it","selected":${it == 301}}""" }
+        val plex = testPlexClient({ request ->
+            when {
+                request.url.encodedPath == "/library/metadata/m1" -> jsonResponse(
+                    """{"MediaContainer":{"Metadata":[{"ratingKey":"m1","type":"movie","title":"Movie","Media":[{"id":1,"bitrate":20000,""" +
+                        """"videoResolution":"1080","Part":[{"id":9,"key":"/library/parts/9/file.mkv","Stream":[$streams]}]}]}]}}""",
+                )
+                request.url.encodedPath == "/video/:/transcode/universal/decision" -> {
+                    held["decision"]?.await()
+                    jsonResponse(
+                        """{"MediaContainer":{"generalDecisionCode":1001,"transcodeDecisionCode":1001,""" +
+                            """"Metadata":[{"Media":[{"container":"mp4","protocol":"hls","selected":true}]}]}}""",
+                    )
+                }
+                else -> {
+                    val pick = request.url.parameters["audioStreamID"]
+                    held[pick]?.await()
+                    if (pick != null && "/parts/" in request.url.encodedPath) picks += pick
+                    jsonResponse("{}")
+                }
+            }
+        })
+        val servers = object : PlaybackServers {
+            override fun client(serverId: ServerId) = plex
+            override fun isServerVisible(serverId: ServerId) = true
+            override val refusedServerIds = emptySet<ServerId>()
+            override fun isClientOnline(serverId: ServerId) = true
+        }
+        with(rig()) {
+            val session = PlaybackSession(
+                engine, HardwareDecoder.APPLE,
+                PlaybackEnvironment(
+                    servers = servers, serverStatus = serverStatus,
+                    resolver = PlaybackSourceResolver(servers, downloads, cachedMetadata(InMemoryApiCacheStore())),
+                    queue = env.queue, playbackState = playbackState, settings = settings, notifier = env.notifier, offlineQueue = null,
+                    history = env.history, trackers = null, trackerMarks = { null }, videoSessions = videoSessions, reportScope = env.reportScope,
+                    sidecars = env.sidecars, scrubPreviews = false,
+                ),
+                backgroundScope,
+            )
+            val item = movie().copy(serverId = TEST_SERVER_ID)
+            session.start(PlayRequest.Item(ServerId(TEST_SERVER_ID), "m1", item = item, qualityPreset = TranscodeQualityPreset.P720_2MBPS))
+            idle()
+            open(600.0)
+            test(session, held, picks)
+        }
+    }
+
+    @Test
     fun aPlexEpisodeKeepsItsShowsQueueFromEveryStart() = runTest {
         // A show's or an episode's Play opens the episode as its page lists it; Continue Watching with its resume point.
         val listed = episode("e2", 2, BackendKind.PLEX).copy(serverId = TEST_SERVER_ID, grandparentId = "show-1")
@@ -2250,6 +2622,291 @@ class PlaybackSessionTest {
                 assertTrue(info.hasPreviousEpisode)
                 assertEquals("Episode 3", info.nextEpisode?.title)
                 assertEquals(42, playbackState.playQueueId, "the show's queue stays for the next episode")
+            }
+        }
+    }
+
+    /**
+     * A Plex server with the episodes [ids] of show-1, whose queue for one starts at it, nothing before it. The show's
+     * episodes asked for land in [asked]; the answer lists [listed], null: that request fails; [gate] holds it.
+     */
+    private fun plexShowFromTheEpisodeOn(ids: List<String>, asked: MutableList<String>, listed: List<String>? = ids, gate: CompletableDeferred<Unit>? = null): MediaBackend {
+        fun row(id: String, entry: Int? = null) = "{" + (entry?.let { """"playQueueItemID":$it,""" } ?: "") +
+            """"ratingKey":"$id","type":"episode","title":"Episode ${id.drop(1)}","grandparentRatingKey":"show-1","parentIndex":1,"index":${id.drop(1)}}"""
+        return testPlexClient({ request ->
+            when (val path = request.url.encodedPath) {
+                "/playQueues" -> {
+                    val queued = ids.dropWhile { it != request.url.parameters["uri"]?.substringAfterLast('/') }
+                    jsonResponse(
+                        """{"MediaContainer":{"playQueueID":42,"playQueueVersion":1,"playQueueSelectedItemID":900,"playQueueTotalCount":${queued.size},""" +
+                            """"Metadata":[${queued.withIndex().joinToString(",") { (i, id) -> row(id, 900 + i) }}]}}""",
+                    )
+                }
+                "/library/metadata/show-1/grandchildren" -> {
+                    asked += path
+                    gate?.await()
+                    if (listed == null) {
+                        jsonResponse("{}", status = 500)
+                    } else {
+                        jsonResponse("""{"MediaContainer":{"size":${listed.size},"totalSize":${listed.size},"Metadata":[${listed.joinToString(",") { row(it) }}]}}""")
+                    }
+                }
+                else -> jsonResponse("{}", status = 404)
+            }
+        })
+    }
+
+    /** The buttons past the first seconds, where Previous restarts. */
+    private fun SessionRig.buttons() = PlayerStates.episodeButtons(session.info.value, canChange = true, pastStart = true)
+
+    private val both = EpisodeButtons(previous = true, next = true, previousRestarts = true)
+    private val atTheEnd = EpisodeButtons(previous = true, next = false, previousRestarts = true)
+
+    @Test
+    fun aPlexEpisodeHasBothButtonsUnlessItIsItsShowsOnlyOne() = runTest {
+        val shows = listOf("e1", "e2", "e3")
+        for ((ids, opened, expected) in listOf(Triple(shows, "e1", both), Triple(shows, "e2", both), Triple(shows, "e3", atTheEnd), Triple(listOf("e1"), "e1", null))) {
+            val asked = mutableListOf<String>()
+            with(SessionRig(this, SessionBackend(serverId = TEST_SERVER_ID, backend = BackendKind.PLEX), queueServer = plexShowFromTheEpisodeOn(ids, asked))) {
+                play(episode(opened, opened.drop(1).toInt(), BackendKind.PLEX).copy(serverId = TEST_SERVER_ID, grandparentId = "show-1"))
+                open(1200.0)
+                idle()
+                assertEquals(expected, buttons(), "$opened of $ids")
+                assertEquals(if (expected == both) 0 else 1, asked.size, "the show is asked only where the queue holds the episode alone: $opened of $ids")
+            }
+        }
+    }
+
+    @Test
+    fun aPlexShowsLastEpisodeReachedThroughItsQueueGoesBackWithoutAskingTheShow() = runTest {
+        val asked = mutableListOf<String>()
+        with(SessionRig(this, SessionBackend(serverId = TEST_SERVER_ID, backend = BackendKind.PLEX), queueServer = plexShowFromTheEpisodeOn(listOf("e1", "e2"), asked))) {
+            play(episode("e1", 1, BackendKind.PLEX).copy(serverId = TEST_SERVER_ID, grandparentId = "show-1"))
+            open(1200.0)
+            idle()
+            session.playNextEpisode()
+            idle()
+            open(1200.0)
+            idle()
+            assertTrue(session.info.value.hasPreviousEpisode)
+            assertEquals(atTheEnd, buttons())
+            assertEquals(0, asked.size)
+        }
+    }
+
+    @Test
+    fun anEpisodeKeepsBothUnlessItsShowListsItAlone() = runTest {
+        for (listed in listOf(null, emptyList(), listOf("e1"))) {
+            val server = plexShowFromTheEpisodeOn(listOf("e1", "e2"), mutableListOf(), listed)
+            with(SessionRig(this, SessionBackend(serverId = TEST_SERVER_ID, backend = BackendKind.PLEX), queueServer = server)) {
+                play(episode("e2", 2, BackendKind.PLEX).copy(serverId = TEST_SERVER_ID, grandparentId = "show-1"))
+                open(1200.0)
+                idle()
+                assertEquals(atTheEnd, buttons(), "the show lists $listed")
+            }
+        }
+    }
+
+    @Test
+    fun aJellyfinOrEmbyEpisodeHasBothButtonsWhereverItsQueueStarts() = runTest {
+        for (dialect in MediaBrowserDialect.entries) for (showPlay in listOf(false, true)) {
+            for ((opened, expected) in listOf("s0e1" to both, "s1e2" to both, "s2e2" to atTheEnd)) {
+                val server = maestroServer(dialect)
+                val backend = SessionBackend(serverId = server.serverId.value, backend = if (dialect == MediaBrowserDialect.EMBY) BackendKind.EMBY else BackendKind.JELLYFIN)
+                val item = maestroEpisodes(server).getValue(opened)
+                with(SessionRig(this, backend, queueServer = server)) {
+                    play(item) { it.copy(showPlay = showPlay) }
+                    open(1200.0)
+                    idle()
+                    assertEquals(expected, buttons(), "$opened on $dialect, showPlay=$showPlay")
+                }
+            }
+        }
+    }
+
+    /** [id] of a Plex show whose queue starts at it, opened directly and 2 s in. */
+    private fun TestScope.twoSecondsInto(rig: SessionRig, id: String) = with(rig) {
+        play(episode(id, id.drop(1).toInt(), BackendKind.PLEX).copy(serverId = TEST_SERVER_ID, grandparentId = "show-1"))
+        open(1200.0)
+        idle()
+        at(2.0)
+    }
+
+    private fun TestScope.plexRig(server: MediaBackend) = SessionRig(this, SessionBackend(serverId = TEST_SERVER_ID, backend = BackendKind.PLEX), queueServer = server)
+
+    /** Before the first seconds are over. */
+    private fun SessionRig.previousOn() = PlayerStates.episodeButtons(session.info.value, canChange = true, pastStart = false)?.previous
+
+    @Test
+    fun previousOnAPlexEpisodeOpenedDirectlyPlaysTheOneBeforeInAQueueOfItsOwn() = runTest {
+        val asked = mutableListOf<String>()
+        with(plexRig(plexShowFromTheEpisodeOn(listOf("e1", "e2", "e3"), asked))) {
+            twoSecondsInto(this, "e2")
+            assertEquals(listOf("e2", "e3"), playbackState.loadedItems.map { it.id })
+            assertEquals(true, previousOn())
+            assertEquals(0, asked.size, "nothing asked until the press")
+
+            session.playPreviousEpisode()
+            idle()
+            assertEquals("https://srv/e1/v1080", engine.loads.last().url)
+            assertEquals("e2", backend.reports.last { it.kind == ReportKind.STOPPED }.itemId)
+            assertEquals(2_000, backend.reports.last { it.kind == ReportKind.STOPPED }.positionMs, "left where it was, as by Next")
+            open(1200.0)
+            idle()
+            assertEquals(listOf("e1", "e2", "e3"), playbackState.loadedItems.map { it.id })
+            assertEquals("Episode 2", session.info.value.nextEpisode?.title)
+            assertEquals(1, asked.size)
+
+            at(2.0)
+            assertEquals(false, previousOn(), "the show's first, as its episodes were read")
+            session.playPreviousEpisode()
+            idle()
+            assertEquals(0.0, engine.state.positionSeconds)
+            assertEquals(2, engine.loads.size, "a restart")
+        }
+    }
+
+    @Test
+    fun previousOnAShowsFirstPlexEpisodeOrWithTheShowUnreadRestartsIt() = runTest {
+        for ((opened, listed) in listOf("e1" to listOf("e1", "e2"), "e2" to null)) {
+            val asked = mutableListOf<String>()
+            with(plexRig(plexShowFromTheEpisodeOn(listOf("e1", "e2"), asked, listed))) {
+                twoSecondsInto(this, opened)
+                session.playPreviousEpisode()
+                idle()
+                assertTrue(asked.isNotEmpty())
+                assertEquals(0.0, engine.state.positionSeconds, "$opened of $listed")
+                assertEquals(1, engine.loads.size)
+            }
+        }
+    }
+
+    @Test
+    fun aSecondPreviousWhileTheEpisodeBeforeIsLookedUpGoesNoFurther() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        with(plexRig(plexShowFromTheEpisodeOn(listOf("e1", "e2", "e3", "e4"), mutableListOf(), gate = gate))) {
+            twoSecondsInto(this, "e3")
+            session.playPreviousEpisode()
+            runCurrent()
+            session.playPreviousEpisode()
+            runCurrent()
+            assertEquals(2.0, engine.state.positionSeconds, "plays on meanwhile")
+            gate.complete(Unit)
+            idle()
+            assertEquals(listOf("e3", "e2"), engine.loads.map { it.url.substringAfter("srv/").substringBefore('/') })
+        }
+    }
+
+    @Test
+    fun nextWhileTheEpisodeBeforeIsLookedUpEndsTheLookup() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        with(plexRig(plexShowFromTheEpisodeOn(listOf("e1", "e2", "e3"), mutableListOf(), gate = gate))) {
+            twoSecondsInto(this, "e2")
+            session.playPreviousEpisode()
+            runCurrent()
+            session.playNextEpisode()
+            runCurrent()
+            assertEquals("https://srv/e3/v1080", engine.loads.last().url)
+            engine.open(1200.0)
+            runCurrent()
+            session.playPreviousEpisode()
+            runCurrent()
+            assertEquals("https://srv/e2/v1080", engine.loads.last().url, "the queue's own, without waiting for the lookup")
+            gate.complete(Unit)
+            idle()
+            assertEquals(3, engine.loads.size, "the first Previous is over")
+        }
+    }
+
+    @Test
+    fun aNextThatFailsWhileTheEpisodeBeforeIsLookedUpEndsTheLookupToo() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        with(plexRig(plexShowFromTheEpisodeOn(listOf("e1", "e2", "e3"), mutableListOf(), gate = gate))) {
+            twoSecondsInto(this, "e2")
+            session.playPreviousEpisode()
+            runCurrent()
+            backend.initialize = { throw MediaServerHttpException(MediaServerHttpErrorType.UNKNOWN, "refused", statusCode = 503) }
+            session.playNextEpisode()
+            runCurrent()
+            assertEquals("${TEST_SERVER_ID}:e2", session.playingKey.value)
+            backend.initialize = { options -> SessionBackend.streamOf(options) }
+            gate.complete(Unit)
+            idle()
+            assertEquals(1, engine.loads.size, "stays on the episode playing")
+        }
+    }
+
+    @Test
+    fun aSeekOrPauseWhileTheEpisodeBeforeIsLookedUpEndsTheLookup() = runTest {
+        // Previous again past the first seconds seeks too: the store's restart.
+        for (act in listOf<PlaybackSession.() -> Unit>({ onSeek(0.0) }, { engine.setPaused(true) })) {
+            val gate = CompletableDeferred<Unit>()
+            with(plexRig(plexShowFromTheEpisodeOn(listOf("e1", "e2"), mutableListOf(), gate = gate))) {
+                twoSecondsInto(this, "e2")
+                session.playPreviousEpisode()
+                runCurrent()
+                session.act()
+                gate.complete(Unit)
+                idle()
+                assertEquals(1, engine.loads.size)
+            }
+        }
+    }
+
+    @Test
+    fun aShowThatTakesTooLongRestartsTheEpisode() = runTest {
+        with(plexRig(plexShowFromTheEpisodeOn(listOf("e1", "e2", "e3"), mutableListOf(), gate = CompletableDeferred()))) {
+            twoSecondsInto(this, "e2")
+            session.playPreviousEpisode()
+            advanceTimeBy(6.seconds)
+            runCurrent()
+            assertEquals(0.0, engine.state.positionSeconds)
+            assertEquals(1, engine.loads.size)
+        }
+    }
+
+    @Test
+    fun aPlaylistsOrShuffledShowsFirstEpisodeHasNothingBeforeIt() = runTest {
+        val episodes = listOf("e2", "e1", "e3").map { id ->
+            episode(id, id.drop(1).toInt(), BackendKind.PLEX).copy(serverId = TEST_SERVER_ID, grandparentId = "show-1")
+        }
+        for ((queue, context) in listOf(LocalPlayQueue(episodes, 0) to "playlist-1", LocalPlayQueue(episodes, 0, shuffled = true) to "show-1")) {
+            val asked = mutableListOf<String>()
+            with(plexRig(plexShowFromTheEpisodeOn(listOf("e1", "e2", "e3"), asked))) {
+                playbackState.setPlaybackFromLocalQueue(queue, context)
+                play(episodes[0])
+                open(1200.0)
+                idle()
+                at(2.0)
+                assertEquals(false, previousOn(), context)
+                session.playPreviousEpisode()
+                idle()
+                assertEquals(0.0, engine.state.positionSeconds)
+                assertEquals(1, engine.loads.size, context)
+                assertEquals(0, asked.size, context)
+            }
+        }
+    }
+
+    @Test
+    fun previousOnAJellyfinOrEmbyEpisodePlaysTheOneBeforeWhereverItsQueueStarts() = runTest {
+        for (dialect in MediaBrowserDialect.entries) for (showPlay in listOf(false, true)) {
+            for ((opened, before) in listOf("s1e2" to "s1e1", "s2e1" to "s1e3", "s2e2" to "s2e1", "s0e1" to null)) {
+                val server = maestroServer(dialect)
+                val backend = SessionBackend(serverId = server.serverId.value, backend = if (dialect == MediaBrowserDialect.EMBY) BackendKind.EMBY else BackendKind.JELLYFIN)
+                val item = maestroEpisodes(server).getValue(opened)
+                val case = "$opened on $dialect, showPlay=$showPlay"
+                with(SessionRig(this, backend, queueServer = server)) {
+                    play(item) { it.copy(showPlay = showPlay) }
+                    open(1200.0)
+                    idle()
+                    at(2.0)
+                    assertEquals(before != null, previousOn(), case)
+                    session.playPreviousEpisode()
+                    idle()
+                    assertEquals("https://srv/${before ?: opened}/v1080", engine.loads.last().url, case)
+                    if (before == null) assertEquals(0.0, engine.state.positionSeconds, case)
+                }
             }
         }
     }
@@ -2413,6 +3070,19 @@ class PlaybackSessionTest {
             play(movie()) { it.copy(audioStreamId = 42) }
             assertEquals(TranscodeQualityPreset.ORIGINAL, backend.initializations.last().qualityPreset)
             assertNull(backend.initializations.last().selectedAudioStreamId)
+        }
+    }
+
+    @Test
+    fun `an audio pick on a file the server transcodes at Original goes to the transcoder`() = runTest {
+        with(rig(BackendKind.JELLYFIN)) {
+            backend.initialize = { SessionBackend.streamOf(it).copy(isTranscoding = true) }
+            play(movie(backend = BackendKind.JELLYFIN))
+            open(600.0)
+            session.selectSourceTrack(TrackKind.AUDIO, 42)
+            idle()
+            assertEquals(TranscodeQualityPreset.ORIGINAL, backend.initializations.last().qualityPreset)
+            assertEquals(42, backend.initializations.last().selectedAudioStreamId)
         }
     }
 
